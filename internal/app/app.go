@@ -2573,6 +2573,7 @@ func Run() error {
 			BackgroundColor:      onOff(a.orbit.theme == "dark" || a.orbit.theme == "" && mygo.Theme.IsDark(), darkPal.bgHex, lightPal.bgHex),
 			Content:              ui.View(a.view),
 		})
+		a.applyThemeSource() // loadSettings ran before there was a window to apply it to
 		a.win.OnClosed(func() {
 			a.hgClose()
 			a.keepWatched()

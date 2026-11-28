@@ -169,6 +169,17 @@ func (a *app) applyThemeSource() {
 	default:
 		mygo.Theme.SetSource(mygo.ThemeSystem)
 	}
+	// The window buttons of the hidden title bar on Windows draw for the
+	// page's own background, or they go black on black when the app is
+	// dark and the system light.
+	switch a.orbit.theme {
+	case "dark":
+		a.win.SetWindowButtonsTheme(mygo.ThemeDark)
+	case "light":
+		a.win.SetWindowButtonsTheme(mygo.ThemeLight)
+	default:
+		a.win.SetWindowButtonsTheme(mygo.ThemeSystem)
+	}
 }
 
 func (a *app) toggleOrbitTheme() {
