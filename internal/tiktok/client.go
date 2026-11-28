@@ -404,8 +404,8 @@ func (c *Client) callViaWeb(w dy.Web, method, relURL, body string) ([]byte, erro
 	if c.cookies().sessionID != "" {
 		loggedIn = "true"
 	}
-	args, _ := json.Marshal([]string{method, relURL, body, loggedIn})
-	js := "const [method, rawUrl, body, goLoggedIn] = " + string(args) + `;
+	args, _ := json.Marshal([]string{method, relURL, body, loggedIn, c.cookies().csrfToken})
+	js := "const [method, rawUrl, body, goLoggedIn, goCsrf] = " + string(args) + `;
 let rel = rawUrl.startsWith("http") ? new URL(rawUrl).pathname + new URL(rawUrl).search : rawUrl;
 const getCookie = (name) => {
   const m = document.cookie.match(new RegExp("(?:^|;\\s*)" + name + "=([^;]+)"));
@@ -466,6 +466,25 @@ const inspectPerf = () => {
   } catch {}
   return { state, matchedUrl };
 };
+// A write (like, save, follow, comment) is refused with 403 without the two
+// CSRF headers TikTok's own page sends: tt-csrf-token, the tt_csrf_token
+// cookie, and x-secsdk-csrf-token, which a HEAD of the same URL hands out in
+// x-ware-csrf-token ("0,<token>,<ttl>,success,<id>").
+const csrf = { tt: goCsrf || getCookie("tt_csrf_token"), sec: "" };
+const secCsrf = async (targetUrl) => {
+  if (csrf.sec) return csrf.sec;
+  try {
+    const h = await fetch(targetUrl, { method: "HEAD", credentials: "include", headers: { "x-secsdk-csrf-request": "1", "x-secsdk-csrf-version": "1.2.22" } });
+    const parts = (h.headers.get("x-ware-csrf-token") || "").split(",");
+    if (parts.length > 1 && parts[1]) csrf.sec = parts[1];
+  } catch {}
+  return csrf.sec || "DOWNGRADE";
+};
+const writeHeaders = async (targetUrl, set) => {
+  if (method !== "POST") return;
+  if (csrf.tt) set("tt-csrf-token", csrf.tt);
+  set("x-secsdk-csrf-token", await secCsrf(targetUrl));
+};
 const doFetch = async (targetUrl) => {
   try {
     const headers = { "accept": "application/json, text/plain, */*" };
@@ -473,6 +492,7 @@ const doFetch = async (targetUrl) => {
     if (method === "POST") {
       headers["content-type"] = "application/x-www-form-urlencoded; charset=UTF-8";
       opts.body = body;
+      await writeHeaders(targetUrl, (k, v) => { headers[k] = v; });
     }
     const r = await fetch(targetUrl, opts);
     const text = await r.text();
@@ -501,7 +521,10 @@ const doFetch = async (targetUrl) => {
     return { status: 0, contentType: "", finalUrl: "", hasSDK, hasBogus: false, hasGnarly: false, msN: 0, hdr: "err", region: pageRegion, text: "" };
   }
 };
-const doXHR = (targetUrl) => new Promise((resolve) => {
+const doXHR = async (targetUrl) => {
+  const pre = {};
+  await writeHeaders(targetUrl, (k, v) => { pre[k] = v; });
+  return await new Promise((resolve) => {
   const xhr = new XMLHttpRequest();
   xhr.open(method, targetUrl, true);
   xhr.withCredentials = true;
@@ -509,6 +532,7 @@ const doXHR = (targetUrl) => new Promise((resolve) => {
   if (method === "POST") {
     xhr.setRequestHeader("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
   }
+  for (const k in pre) xhr.setRequestHeader(k, pre[k]);
   xhr.onload = () => {
     const fu = xhr.responseURL || targetUrl;
     const perf = inspectPerf();
@@ -530,7 +554,8 @@ const doXHR = (targetUrl) => new Promise((resolve) => {
   };
   xhr.onerror = () => resolve({ status: 0, contentType: "", finalUrl: "", hasSDK, hasBogus: false, hasGnarly: false, msN: 0, hdr: "xhrerr", region: pageRegion, text: "" });
   xhr.send(method === "POST" ? body : null);
-});
+  });
+};
 let anyBogus = false, anyGnarly = false, didInit = false;
 const track = (r) => {
   if (r.hasBogus) anyBogus = true;
@@ -639,6 +664,10 @@ func (c *Client) callDirect(method, fullURL, body string) ([]byte, error) {
 	}
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+		if t := c.cookies().csrfToken; t != "" {
+			req.Header.Set("tt-csrf-token", t) // a write is a 403 without it
+		}
+		req.Header.Set("x-secsdk-csrf-token", "DOWNGRADE")
 	}
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Referer", BaseURL+"/")
