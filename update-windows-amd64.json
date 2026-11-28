@@ -1,8 +1,16 @@
 {
-  "version": "0.2.41",
-  "notes": "- 这是小冯自用的分支版，以后在应用里就能直接更新（更新源换成 learningman852/MyDouyin 仓库的 updates 分支）。\n- 新增「设置 → 过滤」：推荐、精选和引力场里可以按点赞数、时长、关键词、作者过滤，也能不看广告、合集短剧和直播；视频「更多」里能一键不看这个作者。\n- 新增窗口固定：右上角图钉按钮，点一下窗口一直在最前面，状态会记住。\n- 修复 TikTok 点赞、收藏、关注提示 HTTP 403。\n- 修复 Windows 深色主题下最小化、最大化按钮看不见，以及顶栏搜索框压住账号。",
-  "date": "2026-11-28T11:49:15Z",
-  "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.41-windows-amd64.tar.gz",
-  "size": 8720451,
-  "signature": "ZfU9Rq8nQnKFja3E8IHFQ+wTFwUg++/YFzjtSUPXozuFUQ0AdmlpGqvEISCHY2tF2YYBNbXOGp7vpEM/4RC0Bw=="
+  "version": "0.2.42",
+  "notes": "- TikTok 的 For You 也用上「设置 → 过滤」：关键词、作者、点赞数、时长、广告、直播都能过滤，「更多」里也能不看这个作者。",
+  "date": "2026-11-28T12:12:15Z",
+  "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.42-windows-amd64.tar.gz",
+  "size": 8720738,
+  "signature": "PYu9TlaXEfLFziAjoxI2jPYwloR+dOSy9S1QVnfRE95QU7JJ9fEdyT13wmqCKbOUdFDq5Y5531wi+wxhcNw1AQ==",
+  "deltas": [
+    {
+      "from": "0.2.41",
+      "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.41-to-0.2.42-windows-amd64.delta",
+      "size": 179597,
+      "signature": "1ErnV/g0OWeKLgKzHvtjvQRpgDkEAxPx5zXbhtn0h82NUo1N9+E6VaTJHLVFwkD6dRNqM660ci5HEWahySBxBw=="
+    }
+  ]
 }
