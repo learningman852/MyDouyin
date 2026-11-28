@@ -20,6 +20,7 @@ import (
 // the login's cookies, and are saved as soon as one changes.
 type settings struct {
 	AutoNext       bool     `json:"autoNext"`
+	HideLive       bool     `json:"hideLive,omitempty"` // 推荐 and 精选 leave out live rooms
 	Danmaku        bool     `json:"danmaku"`
 	DanmakuSpeed   float64  `json:"danmakuSpeed,omitempty"`
 	DanmakuSize    float32  `json:"danmakuSize,omitempty"`
@@ -65,6 +66,7 @@ func (s settings) equal(other settings) bool {
 		return va == vb
 	}
 	return s.AutoNext == other.AutoNext &&
+		s.HideLive == other.HideLive &&
 		s.Danmaku == other.Danmaku &&
 		s.DanmakuSpeed == other.DanmakuSpeed &&
 		s.DanmakuSize == other.DanmakuSize &&
@@ -118,6 +120,7 @@ func (a *app) loadSettings(file string) {
 	if s.HGDirect != nil {
 		hgDirect = *s.HGDirect
 	}
+	a.hideLive = s.HideLive
 	a.autoNext, a.dmOff, a.quality, a.liveQuality, a.upd.auto = s.AutoNext, !s.Danmaku, s.Quality, s.LiveQuality, s.AutoUpdate
 	a.setDanmakuStyle(danmakuStyle{
 		Speed:   s.DanmakuSpeed,
@@ -171,6 +174,7 @@ func (a *app) current() settings {
 	}
 	return settings{
 		AutoNext:       a.autoNext,
+		HideLive:       a.hideLive,
 		Danmaku:        !a.dmOff,
 		DanmakuSpeed:   dm.Speed,
 		DanmakuSize:    dm.Size,
@@ -362,6 +366,12 @@ func (a *app) settingsBody(c *ui.Context) {
 		}
 		group("", func() {
 			row("连播", "播完自动下一个", func() { ui.Switch(c.Key("autoNext"), &a.autoNext).Label("连播开关") })
+			row("推荐不看直播", "推荐和精选里跳过直播间", func() {
+				if ui.Switch(c.Key("hideLive"), &a.hideLive).Label("推荐不看直播开关").Changed() && a.hideLive {
+					a.dropLive(a.feed)
+					a.dropLive(a.picks)
+				}
+			})
 			row("全局倍速", "切换及重启后保留，直播除外", func() {
 				labels := make([]string, len(speeds))
 				for i, speed := range speeds {

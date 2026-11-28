@@ -297,6 +297,11 @@ func (a *app) searchField(c *ui.Context) (left, width float32) {
 			rightReserve = 415
 		}
 	}
+	if runtime.GOOS == "windows" {
+		// topRight sits left of the three native caption buttons there, so
+		// the field must clear them too, or its 搜索 runs under the account pill.
+		rightReserve += 138
+	}
 	width = min(460, w-contentLeft-2*rightReserve)
 	if width >= 220 {
 		return contentLeft + (w-contentLeft-width)/2, width
