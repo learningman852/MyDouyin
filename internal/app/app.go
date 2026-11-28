@@ -177,6 +177,7 @@ type page struct {
 	gen      int  // counts refreshes: a page fetched before one is dropped
 	done     bool // next returned its last page
 	msg      string
+	dupTries int        // pages in a row that brought nothing new
 	paused   bool       // playback state while another page is open
 	authorID string     // an author's works, where is_top is meaningful
 	covers   coverShape // the shape of the covers Douyin serves this list, which its cards take
@@ -391,6 +392,9 @@ type app struct {
 	proxyDraft           string
 	ttRegion             string
 	ttFeed               *page
+	ttSeen               map[string]bool // what played on TikTok's For You (tt_seen.go)
+	ttSeenList           []string
+	ttSeenDirty          int
 	ttFollow             *page
 	ttLive               *page
 	dySnap               *platformSnapshot
@@ -1430,6 +1434,9 @@ func (a *app) more(p *page) {
 				if v.ID != "" && existing[v.ID] {
 					continue
 				}
+				if p == a.ttFeed && a.ttSeen[v.ID] {
+					continue
+				}
 				if a.skips(p, v) {
 					continue
 				}
@@ -1442,6 +1449,12 @@ func (a *app) more(p *page) {
 				p.list = append(p.list, &slot{v: v})
 				added++
 			}
+			if added == 0 && len(vs) > 0 && p == a.ttFeed && p.dupTries < 5 {
+				p.dupTries++ // all seen already: TikTok's next page has others
+				a.more(p)
+				return
+			}
+			p.dupTries = 0
 			a.onOrbitSourceLoaded(p, added)
 			if c := a.cur(); c == p || c.from == p { // a page opened over p while it loaded prepares nothing of p
 				a.fill()
@@ -2289,6 +2302,9 @@ func (a *app) watch(s *slot, at time.Duration) bool {
 	}
 	if at >= time.Second {
 		a.prefetchComments(s)
+		if a.isTikTok() && a.cur() == a.ttFeed {
+			a.markTTSeen(s.v.ID)
+		}
 	}
 	if !s.reported && at >= watchedAfter {
 		s.reported = true
@@ -2530,6 +2546,7 @@ func Run() error {
 	a.ttWeb.a = a
 	c.SetWeb(&a.web)
 	a.loadSettings(settingsFile())
+	a.loadTTSeen()
 	a.pruneFiltered()   // 引力场's cached ring loaded before the filters did
 	os.RemoveAll(a.dir) // leftovers of a crashed run
 	if os.Getenv("DY_LIVE_WRITE") != "" {
@@ -2558,6 +2575,7 @@ func Run() error {
 		a.win.OnClosed(func() {
 			a.hgClose()
 			a.keepWatched()
+			a.keepTTSeen()
 			a.preload.close()
 			a.closeLiveRoom()
 			if a.watchTimer != nil {
