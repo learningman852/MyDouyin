@@ -1,16 +1,16 @@
 {
-  "version": "0.2.44",
-  "notes": "- TikTok 外语文案自动翻译成中文，点「查看原文」能切回；不想要可以在「设置 → 播放 → 翻译」关掉。",
-  "date": "2026-11-28T12:22:55Z",
-  "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.44-windows-amd64.tar.gz",
-  "size": 8724949,
-  "signature": "wFjnT8CoTGsQ4c7jv7EAs5uT4AwossWUYhQG9mwJLUF8bmYmoVnoy46p+H0VadS5g358IWryxNHCtn3LKpEjDQ==",
+  "version": "0.2.45",
+  "notes": "- TikTok 打开评论区时，前 10 条外语评论自动翻译成中文，每条下面能点「查看原文」；和文案自动翻译共用「设置 → 播放 → 翻译」开关。",
+  "date": "2026-11-28T12:28:03Z",
+  "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.45-windows-amd64.tar.gz",
+  "size": 8727594,
+  "signature": "D4+KfxB8OWUd/Rac3QUJ1bOkfxRMcIXKDA4DimiQDDkSJMylNqJOlCMv7EXu7h2+wu5ZIOfTO8TndBAgzQeQAA==",
   "deltas": [
     {
-      "from": "0.2.43",
-      "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.43-to-0.2.44-windows-amd64.delta",
-      "size": 387720,
-      "signature": "dCsWImYuU8El85ey1uLAwHGvhKzCFgE+lEXbmcUKjFpwzC/yjdNXSwNiP14iugMGheH+coU+Bazql5p544kzBQ=="
+      "from": "0.2.44",
+      "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.44-to-0.2.45-windows-amd64.delta",
+      "size": 433306,
+      "signature": "4SbaCFWG1OXAAgrhQcFObBLoafHFQJm8ytNhulB8ni+wT5BocW99PTPuCu2qWSvMrxG5UZp9LeZcyujgIaxiAQ=="
     }
   ]
 }
