@@ -1164,6 +1164,10 @@ func (a *app) caption(c *ui.Context, p *page, s *slot, alpha float32, active boo
 		}
 		ui.Text(c, descText).FontSize(14).TextColor(ui.RGBA(255, 255, 255, 0.88)).MaxLines(2).TextShadow(0, 1, 2, ui.RGBA(0, 0, 0, 0.4))
 		if a.isTikTok() && strings.TrimSpace(s.v.Desc) != "" && !tiktok.IsMostlyChinese(s.v.Desc) {
+			if !a.descTranslateOff && !s.descAutoTried && s.descTrans == "" && !s.descTranslating {
+				s.descAutoTried = true
+				a.translateDesc(s, true)
+			}
 			label := "查看翻译"
 			switch {
 			case s.descTranslating:

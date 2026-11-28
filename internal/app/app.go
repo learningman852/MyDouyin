@@ -68,6 +68,7 @@ type slot struct {
 	descTrans       string
 	descShowTrans   bool
 	descTranslating bool
+	descAutoTried   bool // the caption was translated on its own once, or tried to
 }
 
 // players are what plays a video once it is opened: vp shows it, ap plays
@@ -396,6 +397,7 @@ type app struct {
 	ttSnap               *platformSnapshot
 	subtitlesOff         bool
 	subTranslateOff      bool
+	descTranslateOff     bool // TikTok's foreign captions wait for 查看翻译
 	subtitleLang         string
 	subtitleOpen         bool
 	fetchSubtitle        func(string) ([]tiktok.SubtitleCue, error)

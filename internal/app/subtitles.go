@@ -159,6 +159,15 @@ func (a *app) toggleDescTranslation(s *slot) {
 		s.descShowTrans = !s.descShowTrans
 		return
 	}
+	a.translateDesc(s, false)
+}
+
+// translateDesc translates s's caption into Chinese and shows it; quiet is
+// the automatic one as the caption shows, which fails without a toast.
+func (a *app) translateDesc(s *slot, quiet bool) {
+	if s == nil || s.descTranslating || s.descTrans != "" {
+		return
+	}
 	desc := strings.TrimSpace(s.v.Desc)
 	if desc == "" {
 		return
@@ -171,7 +180,9 @@ func (a *app) toggleDescTranslation(s *slot) {
 		}
 	}
 	if fn == nil {
-		a.toast = "翻译服务暂不可用"
+		if !quiet {
+			a.toast = "翻译服务暂不可用"
+		}
 		return
 	}
 	s.descTranslating = true
@@ -181,7 +192,9 @@ func (a *app) toggleDescTranslation(s *slot) {
 		a.post(func() {
 			s.descTranslating = false
 			if err != nil {
-				a.toast = "翻译失败：" + err.Error()
+				if !quiet {
+					a.toast = "翻译失败：" + err.Error()
+				}
 				return
 			}
 			s.descTrans = translated

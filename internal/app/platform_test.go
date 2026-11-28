@@ -213,6 +213,7 @@ func TestTikTokPhase3SubtitlesAndLive(t *testing.T) {
 	a.translateText = func(text, target string) (string, error) {
 		return "你我之间的绝对规则。", nil
 	}
+	a.descTranslateOff = true // the caption waits for 查看翻译 here
 
 	if a.ttLive == nil {
 		t.Fatal("expected ttLive page to be initialized")

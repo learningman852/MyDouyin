@@ -45,10 +45,11 @@ type settings struct {
 	HGDirect       *bool       `json:"hgDirect,omitempty"`
 	HGSignerURL    string      `json:"hgSignerURL,omitempty"`
 	HGSignerToken  string      `json:"hgSignerToken,omitempty"`
-	ProxyURL       string      `json:"proxyUrl,omitempty"`     // TikTok's proxy, http(s):// or socks5://; "" finds the system's
-	TikTokRegion   string      `json:"tiktokRegion,omitempty"` // e.g. "US", "JP", "GB"
-	Subtitles      *bool       `json:"subtitles,omitempty"`    // nil or true shows WebVTT subtitles on TikTok
-	SubTranslate   *bool       `json:"subTranslate,omitempty"` // nil or true translates non-Chinese subtitles to Chinese
+	ProxyURL       string      `json:"proxyUrl,omitempty"`      // TikTok's proxy, http(s):// or socks5://; "" finds the system's
+	TikTokRegion   string      `json:"tiktokRegion,omitempty"`  // e.g. "US", "JP", "GB"
+	Subtitles      *bool       `json:"subtitles,omitempty"`     // nil or true shows WebVTT subtitles on TikTok
+	SubTranslate   *bool       `json:"subTranslate,omitempty"`  // nil or true translates non-Chinese subtitles to Chinese
+	DescTranslate  *bool       `json:"descTranslate,omitempty"` // nil or true translates TikTok's non-Chinese captions as they show
 }
 
 func (s settings) equal(other settings) bool {
@@ -96,7 +97,8 @@ func (s settings) equal(other settings) bool {
 		s.ProxyURL == other.ProxyURL &&
 		s.TikTokRegion == other.TikTokRegion &&
 		eqBoolPtr(s.Subtitles, other.Subtitles, true) &&
-		eqBoolPtr(s.SubTranslate, other.SubTranslate, true)
+		eqBoolPtr(s.SubTranslate, other.SubTranslate, true) &&
+		eqBoolPtr(s.DescTranslate, other.DescTranslate, true)
 }
 
 // defaultSettings are a first launch's. HGDirect stays nil so unmarshaling
@@ -157,6 +159,7 @@ func (a *app) loadSettings(file string) {
 	a.setSpeed(s.PlaybackSpeed)
 	a.subtitlesOff = s.Subtitles != nil && !*s.Subtitles
 	a.subTranslateOff = s.SubTranslate != nil && !*s.SubTranslate
+	a.descTranslateOff = s.DescTranslate != nil && !*s.DescTranslate
 	a.applyTikTokRegion(s.TikTokRegion)
 	if s.ProxyURL != "" {
 		if err := a.applyProxySetting(s.ProxyURL); err != nil {
@@ -186,6 +189,11 @@ func (a *app) current() settings {
 	if a.subTranslateOff {
 		f := false
 		subTr = &f
+	}
+	var descTr *bool
+	if a.descTranslateOff {
+		f := false
+		descTr = &f
 	}
 	return settings{
 		AutoNext:       a.autoNext,
@@ -218,6 +226,7 @@ func (a *app) current() settings {
 		TikTokRegion:   region,
 		Subtitles:      subs,
 		SubTranslate:   subTr,
+		DescTranslate:  descTr,
 	}
 }
 
@@ -410,6 +419,14 @@ func (a *app) settingsBody(c *ui.Context) {
 		if a.isTikTok() {
 			subOn := !a.subtitlesOff
 			trOn := !a.subTranslateOff
+			descOn := !a.descTranslateOff
+			group("翻译", func() {
+				row("文案自动翻译", "外语文案出现时直接显示中文，点「查看原文」看原文", func() {
+					if ui.Switch(c.Key("descTranslate"), &descOn).Label("文案自动翻译开关").Changed() {
+						a.descTranslateOff = !descOn
+					}
+				})
+			})
 			group("字幕", func() {
 				row("显示字幕", "自动加载并显示视频多语言 WebVTT 字幕", func() {
 					if ui.Switch(c.Key("subtitles"), &subOn).Label("显示字幕开关").Changed() {
