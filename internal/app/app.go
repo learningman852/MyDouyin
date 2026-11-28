@@ -1434,7 +1434,7 @@ func (a *app) more(p *page) {
 				if v.ID != "" && existing[v.ID] {
 					continue
 				}
-				if p == a.ttFeed && a.ttSeen[v.ID] {
+				if a.seenFeed(p) && a.ttSeen[v.ID] {
 					continue
 				}
 				if a.skips(p, v) {
@@ -1449,7 +1449,7 @@ func (a *app) more(p *page) {
 				p.list = append(p.list, &slot{v: v})
 				added++
 			}
-			if added == 0 && len(vs) > 0 && p == a.ttFeed && p.dupTries < 5 {
+			if added == 0 && len(vs) > 0 && a.seenFeed(p) && p.dupTries < 5 {
 				p.dupTries++ // all seen already: TikTok's next page has others
 				a.more(p)
 				return
@@ -2302,7 +2302,7 @@ func (a *app) watch(s *slot, at time.Duration) bool {
 	}
 	if at >= time.Second {
 		a.prefetchComments(s)
-		if a.isTikTok() && a.cur() == a.ttFeed {
+		if a.seenFeed(a.cur()) {
 			a.markTTSeen(s.v.ID)
 		}
 	}

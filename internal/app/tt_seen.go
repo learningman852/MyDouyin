@@ -9,7 +9,15 @@ import (
 // TikTok's web For You is told nothing of what plays here, so it hands back
 // videos already watched, again and again (2026-11-29). What played on it is
 // kept, the newest ttSeenMax, across runs, and left out when it comes back.
+//
+// Douyin's 推荐 too (2026-11-29): it is told only while logged in, in
+// batches, and still repeats.
 const ttSeenMax = 5000
+
+// seenFeed is whether p is a recommend feed that leaves out what was seen.
+func (a *app) seenFeed(p *page) bool {
+	return p != nil && (p == a.ttFeed || p == a.feed)
+}
 
 func (a *app) ttSeenFile() string {
 	if a.settingsFile == "" {
