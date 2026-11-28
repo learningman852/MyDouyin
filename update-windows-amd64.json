@@ -1,16 +1,16 @@
 {
-  "version": "0.2.45",
-  "notes": "- TikTok 打开评论区时，前 10 条外语评论自动翻译成中文，每条下面能点「查看原文」；和文案自动翻译共用「设置 → 播放 → 翻译」开关。",
-  "date": "2026-11-28T12:28:03Z",
-  "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.45-windows-amd64.tar.gz",
-  "size": 8727594,
-  "signature": "D4+KfxB8OWUd/Rac3QUJ1bOkfxRMcIXKDA4DimiQDDkSJMylNqJOlCMv7EXu7h2+wu5ZIOfTO8TndBAgzQeQAA==",
+  "version": "0.2.46",
+  "notes": "- TikTok For You 不再反复推同一批视频：本地记住看过的（最近 5000 条，重启也在），再出现就跳过；一页全是看过的会自动再拉下一页。",
+  "date": "2026-11-28T17:02:15Z",
+  "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.46-windows-amd64.tar.gz",
+  "size": 8728843,
+  "signature": "OwUq/XUYocUQO3IolCzEhtMpUpqpRs4+daiFwR35SxrwnNnLf/xyF6eXyIq++yM5hULR+S31Petq/TAjiKNbBg==",
   "deltas": [
     {
-      "from": "0.2.44",
-      "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.44-to-0.2.45-windows-amd64.delta",
-      "size": 433306,
-      "signature": "4SbaCFWG1OXAAgrhQcFObBLoafHFQJm8ytNhulB8ni+wT5BocW99PTPuCu2qWSvMrxG5UZp9LeZcyujgIaxiAQ=="
+      "from": "0.2.45",
+      "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.45-to-0.2.46-windows-amd64.delta",
+      "size": 348192,
+      "signature": "3JRiH0Lc/Q4rDvCuo61APACREgVOmLUUvRQuzEFe0iYod4Nssv/yEKa6x4VzrGCWMHhfR67mvRxFSyOk17+GBg=="
     }
   ]
 }
