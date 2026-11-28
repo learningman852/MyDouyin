@@ -21,6 +21,7 @@ import (
 type settings struct {
 	AutoNext       bool        `json:"autoNext"`
 	HideLive       bool        `json:"hideLive,omitempty"` // the recommendations leave out live rooms
+	OnTop          bool        `json:"onTop,omitempty"`    // 窗口固定: the window stays over the others
 	Filter         videoFilter `json:"filter,omitempty"`   // what else they leave out
 	Danmaku        bool        `json:"danmaku"`
 	DanmakuSpeed   float64     `json:"danmakuSpeed,omitempty"`
@@ -68,6 +69,7 @@ func (s settings) equal(other settings) bool {
 	}
 	return s.AutoNext == other.AutoNext &&
 		s.HideLive == other.HideLive &&
+		s.OnTop == other.OnTop &&
 		s.Filter.equal(other.Filter) &&
 		s.Danmaku == other.Danmaku &&
 		s.DanmakuSpeed == other.DanmakuSpeed &&
@@ -123,6 +125,7 @@ func (a *app) loadSettings(file string) {
 		hgDirect = *s.HGDirect
 	}
 	a.hideLive = s.HideLive
+	a.onTop = s.OnTop
 	a.filter = s.Filter
 	a.filter.Words, a.filter.Authors = cleanWords(a.filter.Words), cleanWords(a.filter.Authors)
 	a.autoNext, a.dmOff, a.quality, a.liveQuality, a.upd.auto = s.AutoNext, !s.Danmaku, s.Quality, s.LiveQuality, s.AutoUpdate
@@ -179,6 +182,7 @@ func (a *app) current() settings {
 	return settings{
 		AutoNext:       a.autoNext,
 		HideLive:       a.hideLive,
+		OnTop:          a.onTop,
 		Filter:         a.filter,
 		Danmaku:        !a.dmOff,
 		DanmakuSpeed:   dm.Speed,

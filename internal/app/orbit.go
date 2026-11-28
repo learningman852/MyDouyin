@@ -488,6 +488,9 @@ func (a *app) topRight(c *ui.Context) {
 	}
 	ui.Row(c.Key("top-right")).Absolute().Top(11).Right(right).Gap(6).AlignItems(ui.Center).ZIndex(30).Children(func() {
 		a.updatePill(c)
+		if iconButton(c.Key("ontop"), onOff(a.onTop, iconPinFill, iconPin), 16, onOff(a.onTop, pal.accent, pal.muted), onOff(a.onTop, "取消窗口固定", "窗口固定（置顶）")).Clicked() {
+			a.setOnTop(!a.onTop)
+		}
 		themeIcon := onOff(pal.dark, iconSun, iconMoon)
 		themeLabel := onOff(pal.dark, "切换浅色主题", "切换深色主题")
 		if iconButton(c.Key("theme"), themeIcon, 16, pal.muted, themeLabel).Clicked() {
@@ -924,4 +927,13 @@ func (a *app) orbitCards(c *ui.Context, w, h float32) {
 			a.img.getSized(src.list[(start+orbitRing+i)%n].v.Cover, coverEdge)
 		}
 	}
+}
+
+// setOnTop keeps the window over the others, or lets it go, as 窗口固定.
+func (a *app) setOnTop(on bool) {
+	a.onTop = on
+	if a.win != nil {
+		a.win.SetAlwaysOnTop(on)
+	}
+	a.toast = onOff(on, "窗口已固定在最前", "已取消窗口固定")
 }

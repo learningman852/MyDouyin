@@ -292,6 +292,7 @@ type app struct {
 	autoNext       bool          // 连播: the next video once one ends, rather than again
 	hideLive       bool          // 推荐不看直播: the recommendations leave out live rooms
 	filter         videoFilter   // what the recommendations leave out, the 过滤 page's
+	onTop          bool          // 窗口固定: the window stays over the others
 	filterUI       filterState
 	dmOff          bool         // bullet comments hidden
 	dmStyle        danmakuStyle // bullet-comment speed, font size, stroke, opacity
@@ -2543,6 +2544,9 @@ func Run() error {
 			Content:              ui.View(a.view),
 		})
 		a.applyThemeSource() // loadSettings ran before there was a window to apply it to
+		if a.onTop {
+			a.win.SetAlwaysOnTop(true)
+		}
 		a.win.OnClosed(func() {
 			a.hgClose()
 			a.keepWatched()
