@@ -73,9 +73,9 @@ func (f videoFilter) blocks(v dy.Video) bool {
 }
 
 // recommends is whether p is one of the recommendation lists the filters
-// and 推荐不看直播 apply to.
+// and 推荐不看直播 apply to, TikTok's For You among them.
 func (a *app) recommends(p *page) bool {
-	return p != nil && (p == a.feed || p == a.picks || p == a.orbitPicks)
+	return p != nil && (p == a.feed || p == a.picks || p == a.orbitPicks || p == a.ttFeed)
 }
 
 // recommendsShown is whether the page shown plays a recommendation list.
@@ -99,7 +99,7 @@ func (a *app) skips(p *page, v dy.Video) bool {
 // pruneFiltered takes what the filters now block out of the recommendation
 // lists loaded, as a setting changes.
 func (a *app) pruneFiltered() {
-	for _, p := range []*page{a.feed, a.picks, a.orbitPicks} {
+	for _, p := range []*page{a.feed, a.picks, a.orbitPicks, a.ttFeed} {
 		a.dropSkipped(p)
 	}
 }

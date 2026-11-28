@@ -1,7 +1,7 @@
 {
   "name": "MyDouyin",
   "identifier": "dev.margbug.mydouyin",
-  "version": "0.2.41",
+  "version": "0.2.42",
   "out": "build.noindex",
   "updates": {
     "publicKey": "K7fw7HfTPKugvI+7VH/iGeLcKzA3fywLDTQXrlTItw8=",

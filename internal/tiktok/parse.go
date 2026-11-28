@@ -113,6 +113,7 @@ type ttItem struct {
 	Digged     bool     `json:"digged"`
 	Collected  bool     `json:"itemControl"` // ignored if non-bool; see below
 	IsPinned   bool     `json:"isPinnedItem"`
+	IsAd       bool     `json:"isAd"`
 	Author     ttAuthor `json:"author"`
 	Video      struct {
 		Width         int              `json:"width"`
@@ -373,6 +374,7 @@ func parseItems(items []ttItem) []dy.Video {
 			Avatar:       avatar,
 			Created:      time.Unix(int64(it.CreateTime), 0),
 			Pinned:       it.IsPinned,
+			Ad:           it.IsAd,
 			Liked:        it.Digged,
 			Saved:        it.Collected,
 			Qualities:    qs,
