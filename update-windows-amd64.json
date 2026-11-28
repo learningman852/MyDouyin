@@ -1,16 +1,16 @@
 {
-  "version": "0.2.46",
-  "notes": "- TikTok For You 不再反复推同一批视频：本地记住看过的（最近 5000 条，重启也在），再出现就跳过；一页全是看过的会自动再拉下一页。",
-  "date": "2026-11-28T17:02:15Z",
-  "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.46-windows-amd64.tar.gz",
-  "size": 8728843,
-  "signature": "OwUq/XUYocUQO3IolCzEhtMpUpqpRs4+daiFwR35SxrwnNnLf/xyF6eXyIq++yM5hULR+S31Petq/TAjiKNbBg==",
+  "version": "0.2.47",
+  "notes": "- 抖音「推荐」也跳过看过的视频（和 TikTok For You 同样做法，本地记住最近 5000 条）。",
+  "date": "2026-11-28T17:07:21Z",
+  "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.47-windows-amd64.tar.gz",
+  "size": 8729218,
+  "signature": "lwbmigIOg525HI4H4NgG3b4Srcq/GN0SMtTLwP/g28E5Xutl0ScHIgMZ573slwKlcWQiqgq+taxgIBd0FUZFAw==",
   "deltas": [
     {
-      "from": "0.2.45",
-      "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.45-to-0.2.46-windows-amd64.delta",
-      "size": 348192,
-      "signature": "3JRiH0Lc/Q4rDvCuo61APACREgVOmLUUvRQuzEFe0iYod4Nssv/yEKa6x4VzrGCWMHhfR67mvRxFSyOk17+GBg=="
+      "from": "0.2.46",
+      "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.46-to-0.2.47-windows-amd64.delta",
+      "size": 208956,
+      "signature": "skvGqgrjWnDSmqOPdH72uTjmvheeLq3Gk2jXg53zapNf4jGWBslXw+LjMAIkF1fYrD/8NyASHSC2YX5by3SsBQ=="
     }
   ]
 }
