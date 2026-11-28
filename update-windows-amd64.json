@@ -1,16 +1,16 @@
 {
-  "version": "0.2.43",
-  "notes": "- TikTok 和抖音的过滤分开了：在 TikTok 模式下打开「设置 → 过滤」改的是 TikTok 的，在抖音模式下改的是抖音的；「不看这个作者」也只记在当前这边。\n- TikTok 预先加好一组中国政治、历史类屏蔽关键词，不想要的点一下就能删。",
-  "date": "2026-11-28T12:16:54Z",
-  "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.43-windows-amd64.tar.gz",
-  "size": 8723580,
-  "signature": "8MRHjjJmSkWB7oBNINAUeP8F+f6yVbG9WQIEunWmHrvYufd66WTj0XUII0vGNK84usrGT5Xnt6GqfmjLiwULCw==",
+  "version": "0.2.44",
+  "notes": "- TikTok 外语文案自动翻译成中文，点「查看原文」能切回；不想要可以在「设置 → 播放 → 翻译」关掉。",
+  "date": "2026-11-28T12:22:55Z",
+  "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.44-windows-amd64.tar.gz",
+  "size": 8724949,
+  "signature": "wFjnT8CoTGsQ4c7jv7EAs5uT4AwossWUYhQG9mwJLUF8bmYmoVnoy46p+H0VadS5g358IWryxNHCtn3LKpEjDQ==",
   "deltas": [
     {
-      "from": "0.2.41",
-      "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.41-to-0.2.43-windows-amd64.delta",
-      "size": 399186,
-      "signature": "vZqKjOz+0rvV/VLWDL0ywYJnKDSePWtqNKoKN/yNDey2Uqr8VbE65ViqwAXY0HfSTtDh2ZwrdsvDTQRq/UdCCA=="
+      "from": "0.2.43",
+      "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.43-to-0.2.44-windows-amd64.delta",
+      "size": 387720,
+      "signature": "dCsWImYuU8El85ey1uLAwHGvhKzCFgE+lEXbmcUKjFpwzC/yjdNXSwNiP14iugMGheH+coU+Bazql5p544kzBQ=="
     }
   ]
 }
