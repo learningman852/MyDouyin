@@ -421,8 +421,8 @@ func (a *app) settingsBody(c *ui.Context) {
 			trOn := !a.subTranslateOff
 			descOn := !a.descTranslateOff
 			group("翻译", func() {
-				row("文案自动翻译", "外语文案出现时直接显示中文，点「查看原文」看原文", func() {
-					if ui.Switch(c.Key("descTranslate"), &descOn).Label("文案自动翻译开关").Changed() {
+				row("自动翻译", "外语文案和评论区前 10 条评论直接显示中文，点「查看原文」看原文", func() {
+					if ui.Switch(c.Key("descTranslate"), &descOn).Label("自动翻译开关").Changed() {
 						a.descTranslateOff = !descOn
 					}
 				})

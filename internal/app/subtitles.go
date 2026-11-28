@@ -271,3 +271,49 @@ func (a *app) subtitleMenu(c *ui.Context, s *slot) {
 		}
 	})
 }
+
+// translateComments puts the first ten of TikTok's comments not in Chinese
+// into Chinese once the panel shows them, in one request; the rest, the
+// replies and Douyin's stay as written.
+func (a *app) translateComments(sh *sheet) {
+	if sh == nil || sh.transTried || len(sh.items) == 0 || !a.isTikTok() || a.descTranslateOff || a.tt == nil {
+		return
+	}
+	sh.transTried = true
+	var ids []string
+	var cues []tiktok.SubtitleCue
+	for _, cm := range sh.items[:min(10, len(sh.items))] {
+		if t := strings.TrimSpace(cm.Text); t != "" && !tiktok.IsMostlyChinese(t) {
+			ids = append(ids, cm.ID)
+			cues = append(cues, tiktok.SubtitleCue{Text: t})
+		}
+	}
+	if len(cues) == 0 {
+		return
+	}
+	tt, target := a.tt, a.subtitleTranslateTarget()
+	go func() {
+		out, err := tt.TranslateCues(cues, target)
+		a.post(func() {
+			if err != nil || len(out) != len(ids) {
+				return
+			}
+			if sh.trans == nil {
+				sh.trans = map[string]string{}
+			}
+			for i, id := range ids {
+				if t := strings.TrimSpace(out[i].Text); t != "" && t != cues[i].Text {
+					sh.trans[id] = t
+				}
+			}
+		})
+	}()
+}
+
+// sheetTrans is comment id's translation in sh, "" for none.
+func sheetTrans(sh *sheet, id string) string {
+	if sh == nil {
+		return ""
+	}
+	return sh.trans[id]
+}

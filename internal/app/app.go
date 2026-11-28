@@ -1082,6 +1082,10 @@ type sheet struct {
 	relBusy bool
 	relDone bool
 	relMsg  string
+
+	trans      map[string]string // TikTok's first comments in Chinese, by comment ID
+	showOrig   map[string]bool   // the translated comments shown as written, by ID
+	transTried bool              // the first comments were sent to translate
 }
 
 // thread is a comment's replies, shown under it while open, loaded a page

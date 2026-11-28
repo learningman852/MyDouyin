@@ -2318,6 +2318,33 @@ func (a *app) emojiSpans(text string, size float32, weight int) ([]ui.Span, emoj
 // commentBody is a comment's text, with the emoji it names drawn in it, as
 // Douyin's, then its pictures.
 func (a *app) commentBody(c *ui.Context, sh *sheet, cm dy.Comment, size float32) {
+	a.translateComments(sh)
+	if tr := sheetTrans(sh, cm.ID); tr != "" {
+		orig := sh.showOrig[cm.ID]
+		if !orig {
+			ui.Text(c, tr).FontSize(size).TextColor(pal.text)
+		}
+		defer func() {
+			label := onOff(orig, "查看翻译", "查看原文")
+			b := ui.ButtonBase(c.Key("tr:" + cm.ID)).AlignSelf(ui.Start).FocusRing(false).Cursor(ui.CursorPointer).Label(label)
+			b.Children(func() {
+				t := ui.Text(c, label).FontSize(size - 2).TextColor(onOff(b.Hovered(), pal.strong, pal.muted))
+				if b.Hovered() {
+					t.Underline()
+				}
+			})
+			if b.Clicked() {
+				if sh.showOrig == nil {
+					sh.showOrig = map[string]bool{}
+				}
+				sh.showOrig[cm.ID] = !orig
+			}
+		}()
+		if !orig {
+			a.commentPics(c, cm)
+			return
+		}
+	}
 	if len(cm.Links) != 0 {
 		a.commentRichText(c, sh, cm, size)
 	} else if cm.Text != "" {
@@ -2328,6 +2355,11 @@ func (a *app) commentBody(c *ui.Context, sh *sheet, cm dy.Comment, size float32)
 			ui.RichText(c, spans...).FontSize(size).TextColor(pal.text).Label(cm.Text).DrawObjects(pics.draw)
 		}
 	}
+	a.commentPics(c, cm)
+}
+
+// commentPics is a comment's pictures, under its text.
+func (a *app) commentPics(c *ui.Context, cm dy.Comment) {
 	for i, pic := range cm.Pics {
 		const edge = 120
 		bmp := a.img.getSized(pic.Thumb, commentPicEdge)
