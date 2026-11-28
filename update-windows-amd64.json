@@ -1,16 +1,16 @@
 {
-  "version": "0.2.47",
-  "notes": "- 抖音「推荐」也跳过看过的视频（和 TikTok For You 同样做法，本地记住最近 5000 条）。",
-  "date": "2026-11-28T17:07:21Z",
-  "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.47-windows-amd64.tar.gz",
-  "size": 8729218,
-  "signature": "lwbmigIOg525HI4H4NgG3b4Srcq/GN0SMtTLwP/g28E5Xutl0ScHIgMZ573slwKlcWQiqgq+taxgIBd0FUZFAw==",
+  "version": "0.2.48",
+  "notes": "- 清晰度默认改为最高（4K 档：每个视频放它有的最高清晰度）。之前没手动选过清晰度的会自动变成最高；选过的保持不变。",
+  "date": "2026-11-28T17:23:14Z",
+  "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.48-windows-amd64.tar.gz",
+  "size": 8729810,
+  "signature": "qdAaztSGG2IRZJhud1TTmlryV9FeVj0a+pqod1HtYKUcKbbhm8u5A3+ktYdWGrnQxQBeZnpisOLpDSbiDHM+Bg==",
   "deltas": [
     {
-      "from": "0.2.46",
-      "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.46-to-0.2.47-windows-amd64.delta",
-      "size": 208956,
-      "signature": "skvGqgrjWnDSmqOPdH72uTjmvheeLq3Gk2jXg53zapNf4jGWBslXw+LjMAIkF1fYrD/8NyASHSC2YX5by3SsBQ=="
+      "from": "0.2.47",
+      "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.47-to-0.2.48-windows-amd64.delta",
+      "size": 186281,
+      "signature": "FbSN/A4iua26jopD5/fLlYgBWHh6QQ725a35JzNq8PYyriYwg+6+wO8A6fi+eAHFKHD+ao+ne072I2kjRsJmCQ=="
     }
   ]
 }
