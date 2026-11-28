@@ -139,6 +139,9 @@ func (a *app) loadSettings(file string) {
 	a.ttFilter.Words, a.ttFilter.Authors = cleanWords(a.ttFilter.Words), cleanWords(a.ttFilter.Authors)
 	a.filter.Words, a.filter.Authors = cleanWords(a.filter.Words), cleanWords(a.filter.Authors)
 	a.autoNext, a.dmOff, a.quality, a.liveQuality, a.upd.auto = s.AutoNext, !s.Danmaku, s.Quality, s.LiveQuality, s.AutoUpdate
+	if a.quality == "" { // never chosen: the highest each video has (4K picks the best up to 4K), as the user asked 2026-11-29
+		a.quality = "4K"
+	}
 	a.setDanmakuStyle(danmakuStyle{
 		Speed:   s.DanmakuSpeed,
 		Size:    s.DanmakuSize,
@@ -410,7 +413,7 @@ func (a *app) settingsBody(c *ui.Context) {
 					}
 				}
 			})
-			row("清晰度", "智能：按网速自动选择", func() {
+			row("清晰度", "默认 4K：每个视频放它最高的清晰度；智能：按网速自动选择", func() {
 				if ui.Select(c.Key("quality"), &q, qualityChoices).Width(120).Label("清晰度").Changed() {
 					a.setQuality(q)
 				}
