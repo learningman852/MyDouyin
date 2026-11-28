@@ -87,6 +87,7 @@ type Video struct {
 	WideCover        string // a 16:9 cover of 1760×990, which 精选 has for most of its videos; "" elsewhere
 	Mix              Mix    // the series the video is an episode of, if any
 	Live             *Live  // a live room in the list, which has no PlayURL
+	Ad               bool   // an advertisement Douyin put in the list (is_ads)
 	Created          time.Time
 	Pinned           bool // the author pinned it atop their posts
 
@@ -785,10 +786,11 @@ type aweme struct {
 		Raw string `json:"rawdata"`
 	} `json:"cell_room"` // a live room, in place of a video
 	Desc    string
-	Created int64 `json:"create_time"`
-	Digged  int   `json:"user_digged"`
-	Saved   int   `json:"collect_stat"`
-	Top     int   `json:"is_top"`
+	IsAds   json.RawMessage `json:"is_ads"` // true or 1 for an ad; its type is not to be relied on
+	Created int64           `json:"create_time"`
+	Digged  int             `json:"user_digged"`
+	Saved   int             `json:"collect_stat"`
+	Top     int             `json:"is_top"`
 	Author  struct {
 		Nickname     string
 		UID          string `json:"uid"`
@@ -856,9 +858,16 @@ func videos(list []aweme) []Video {
 			Likes: a.Stats.Likes, Comments: a.Stats.Comments, Collects: a.Stats.Collects, Shares: a.Stats.Shares,
 			Cover: a.Video.Cover.first(), Poster: firstNonEmpty(a.Video.Origin.first(), a.Video.Cover.first()), WideCover: a.Video.Wide.first(),
 			Avatar: a.Author.Avatar.first(), Created: time.Unix(a.Created, 0),
-			Liked: a.Digged == 1, Saved: a.Saved == 1, Pinned: a.Top == 1, Qualities: qs})
+			Liked: a.Digged == 1, Saved: a.Saved == 1, Pinned: a.Top == 1, Qualities: qs, Ad: truthy(a.IsAds)})
 	}
 	return out
+}
+
+// truthy is whether a JSON value is true, a nonzero number, or a nonempty
+// string other than "0" and "false".
+func truthy(raw json.RawMessage) bool {
+	v := strings.Trim(strings.TrimSpace(string(raw)), `"`)
+	return v != "" && v != "null" && v != "false" && v != "0"
 }
 
 // getJSON calls Get and decodes the body into v, which must carry status_code.

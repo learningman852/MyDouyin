@@ -94,7 +94,7 @@ func (a *app) view(c *ui.Context) {
 
 	liveInputFocused := a.mode != modeHongguo && a.liveChat != nil && c.Focused(a.liveChat.input)
 	commentInputFocused := a.mode != modeHongguo && a.sheet != nil && !a.sheet.related && (c.Focused(a.sheet.draft.input) || a.sheet.draft.emojiOpen)
-	settingsInputFocused := c.Focused(a.hgSignerURLBox) || c.Focused(a.hgSignerTokenBox) || c.Focused(a.dmBlockBox)
+	settingsInputFocused := c.Focused(a.hgSignerURLBox) || c.Focused(a.hgSignerTokenBox) || c.Focused(a.dmBlockBox) || a.filterInputFocused(c)
 	hgSearchFocused := a.mode == modeHongguo && a.hg != nil && c.Focused(a.hg.searchBox)
 	modalOpen := a.settingsOpen || a.upd.dialogOpen || a.loginOpen || a.group.open || a.picViewer.open || giftOpen
 	textFocused := liveInputFocused || commentInputFocused || settingsInputFocused || hgSearchFocused || c.Focused(a.searchBox) || c.Focused(a.shareBox) || c.Focused(a.dmBox)
@@ -1944,6 +1944,10 @@ func (a *app) moreMenu(c *ui.Context, anchor ui.Element, s *slot) {
 				a.moreOpen = false
 				a.save(s)
 			}
+		}
+		if s.v.Author != "" && a.recommendsShown() && menuItem(c, iconClose, "不看这个作者").Clicked() {
+			a.moreOpen = false
+			a.blockAuthor(s.v)
 		}
 		if menuItem(c, iconLink, "复制链接").Clicked() {
 			a.moreOpen = false

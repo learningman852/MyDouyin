@@ -290,12 +290,14 @@ type app struct {
 	speed          float64       // 1 as recorded
 	speedBits      atomic.Uint64 // speed for the decoders
 	autoNext       bool          // 连播: the next video once one ends, rather than again
-	hideLive       bool          // 推荐不看直播: 推荐 and 精选 leave out live rooms
-	dmOff          bool          // bullet comments hidden
-	dmStyle        danmakuStyle  // bullet-comment speed, font size, stroke, opacity
-	dmMergeOff     bool          // repeats each shown, rather than folded into one as 来了×12
-	dmBlock        []string      // words whose bullet comments are not shown, kept on this computer
-	dmBlockText    string        // the blocked word being written in the settings
+	hideLive       bool          // 推荐不看直播: the recommendations leave out live rooms
+	filter         videoFilter   // what the recommendations leave out, the 过滤 page's
+	filterUI       filterState
+	dmOff          bool         // bullet comments hidden
+	dmStyle        danmakuStyle // bullet-comment speed, font size, stroke, opacity
+	dmMergeOff     bool         // repeats each shown, rather than folded into one as 来了×12
+	dmBlock        []string     // words whose bullet comments are not shown, kept on this computer
+	dmBlockText    string       // the blocked word being written in the settings
 	dmBlockBox     ui.Handle
 	dmBadges       map[dmBadgeKey]*dmBadge // merged comments' count pills, by count and size
 	dmSettingsOpen bool                    // the bar's danmaku style popover
@@ -1419,7 +1421,7 @@ func (a *app) more(p *page) {
 				if v.ID != "" && existing[v.ID] {
 					continue
 				}
-				if a.skipsLive(p, v) {
+				if a.skips(p, v) {
 					continue
 				}
 				if v.ID != "" {
@@ -1437,40 +1439,6 @@ func (a *app) more(p *page) {
 			}
 		})
 	}()
-}
-
-// skipsLive is whether v, a live room, stays out of p: 推荐 and 精选 with
-// 推荐不看直播 on. The 直播 tab and the pages of followed accounts keep theirs.
-func (a *app) skipsLive(p *page, v dy.Video) bool {
-	return a.hideLive && v.Live != nil && p != nil && (p == a.feed || p == a.picks)
-}
-
-// dropLive takes the live rooms out of p as 推荐不看直播 turns on, keeping
-// the video playing now, live or not, so nothing under the dialog jumps.
-func (a *app) dropLive(p *page) {
-	if p == nil || len(p.list) == 0 {
-		return
-	}
-	cur := -1
-	if p.idx >= 0 && p.idx < len(p.list) {
-		cur = p.idx
-	}
-	kept := p.list[:0:0]
-	idx := 0
-	for i, s := range p.list {
-		if s.v.Live != nil && i != cur {
-			a.release(s)
-			continue
-		}
-		if i == cur {
-			idx = len(kept)
-		}
-		kept = append(kept, s)
-	}
-	p.list, p.idx = kept, idx
-	if len(p.list) == 0 {
-		p.done = false
-	}
 }
 
 // fill only opens the visible video. The next item can preload its track data
@@ -2553,6 +2521,7 @@ func Run() error {
 	a.ttWeb.a = a
 	c.SetWeb(&a.web)
 	a.loadSettings(settingsFile())
+	a.pruneFiltered()   // 引力场's cached ring loaded before the filters did
 	os.RemoveAll(a.dir) // leftovers of a crashed run
 	if os.Getenv("DY_LIVE_WRITE") != "" {
 		mygo.App.SetActivationPolicy(mygo.ActivationPolicyProhibited)

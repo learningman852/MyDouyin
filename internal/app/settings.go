@@ -19,32 +19,33 @@ import (
 // (连播, the bullet comments, the definition, the volume). They live beside
 // the login's cookies, and are saved as soon as one changes.
 type settings struct {
-	AutoNext       bool     `json:"autoNext"`
-	HideLive       bool     `json:"hideLive,omitempty"` // 推荐 and 精选 leave out live rooms
-	Danmaku        bool     `json:"danmaku"`
-	DanmakuSpeed   float64  `json:"danmakuSpeed,omitempty"`
-	DanmakuSize    float32  `json:"danmakuSize,omitempty"`
-	DanmakuWeight  int      `json:"danmakuWeight,omitempty"`
-	DanmakuStroke  string   `json:"danmakuStroke,omitempty"`
-	DanmakuOpacity float32  `json:"danmakuOpacity,omitempty"`
-	DanmakuArea    float32  `json:"danmakuArea,omitempty"`
-	DanmakuMerge   *bool    `json:"danmakuMerge,omitempty"` // nil or true folds repeats into one, as 来了×12
-	DanmakuBlock   []string `json:"danmakuBlock,omitempty"` // words whose bullet comments are not shown
-	Quality        string   `json:"quality"`                // "" or 智能 for Douyin's pick
-	LiveQuality    string   `json:"liveQuality,omitempty"`  // "" or 智能 for live default
-	Volume         float64  `json:"volume"`
-	PlaybackSpeed  float64  `json:"playbackSpeed"`
-	Muted          bool     `json:"muted"`
-	AutoUpdate     bool     `json:"autoUpdate"`
-	Theme          string   `json:"theme,omitempty"` // "", "light", or "dark"
-	Mode           string   `json:"mode,omitempty"`
-	HGDirect       *bool    `json:"hgDirect,omitempty"`
-	HGSignerURL    string   `json:"hgSignerURL,omitempty"`
-	HGSignerToken  string   `json:"hgSignerToken,omitempty"`
-	ProxyURL       string   `json:"proxyUrl,omitempty"`     // TikTok's proxy, http(s):// or socks5://; "" finds the system's
-	TikTokRegion   string   `json:"tiktokRegion,omitempty"` // e.g. "US", "JP", "GB"
-	Subtitles      *bool    `json:"subtitles,omitempty"`    // nil or true shows WebVTT subtitles on TikTok
-	SubTranslate   *bool    `json:"subTranslate,omitempty"` // nil or true translates non-Chinese subtitles to Chinese
+	AutoNext       bool        `json:"autoNext"`
+	HideLive       bool        `json:"hideLive,omitempty"` // the recommendations leave out live rooms
+	Filter         videoFilter `json:"filter,omitempty"`   // what else they leave out
+	Danmaku        bool        `json:"danmaku"`
+	DanmakuSpeed   float64     `json:"danmakuSpeed,omitempty"`
+	DanmakuSize    float32     `json:"danmakuSize,omitempty"`
+	DanmakuWeight  int         `json:"danmakuWeight,omitempty"`
+	DanmakuStroke  string      `json:"danmakuStroke,omitempty"`
+	DanmakuOpacity float32     `json:"danmakuOpacity,omitempty"`
+	DanmakuArea    float32     `json:"danmakuArea,omitempty"`
+	DanmakuMerge   *bool       `json:"danmakuMerge,omitempty"` // nil or true folds repeats into one, as 来了×12
+	DanmakuBlock   []string    `json:"danmakuBlock,omitempty"` // words whose bullet comments are not shown
+	Quality        string      `json:"quality"`                // "" or 智能 for Douyin's pick
+	LiveQuality    string      `json:"liveQuality,omitempty"`  // "" or 智能 for live default
+	Volume         float64     `json:"volume"`
+	PlaybackSpeed  float64     `json:"playbackSpeed"`
+	Muted          bool        `json:"muted"`
+	AutoUpdate     bool        `json:"autoUpdate"`
+	Theme          string      `json:"theme,omitempty"` // "", "light", or "dark"
+	Mode           string      `json:"mode,omitempty"`
+	HGDirect       *bool       `json:"hgDirect,omitempty"`
+	HGSignerURL    string      `json:"hgSignerURL,omitempty"`
+	HGSignerToken  string      `json:"hgSignerToken,omitempty"`
+	ProxyURL       string      `json:"proxyUrl,omitempty"`     // TikTok's proxy, http(s):// or socks5://; "" finds the system's
+	TikTokRegion   string      `json:"tiktokRegion,omitempty"` // e.g. "US", "JP", "GB"
+	Subtitles      *bool       `json:"subtitles,omitempty"`    // nil or true shows WebVTT subtitles on TikTok
+	SubTranslate   *bool       `json:"subTranslate,omitempty"` // nil or true translates non-Chinese subtitles to Chinese
 }
 
 func (s settings) equal(other settings) bool {
@@ -67,6 +68,7 @@ func (s settings) equal(other settings) bool {
 	}
 	return s.AutoNext == other.AutoNext &&
 		s.HideLive == other.HideLive &&
+		s.Filter.equal(other.Filter) &&
 		s.Danmaku == other.Danmaku &&
 		s.DanmakuSpeed == other.DanmakuSpeed &&
 		s.DanmakuSize == other.DanmakuSize &&
@@ -121,6 +123,8 @@ func (a *app) loadSettings(file string) {
 		hgDirect = *s.HGDirect
 	}
 	a.hideLive = s.HideLive
+	a.filter = s.Filter
+	a.filter.Words, a.filter.Authors = cleanWords(a.filter.Words), cleanWords(a.filter.Authors)
 	a.autoNext, a.dmOff, a.quality, a.liveQuality, a.upd.auto = s.AutoNext, !s.Danmaku, s.Quality, s.LiveQuality, s.AutoUpdate
 	a.setDanmakuStyle(danmakuStyle{
 		Speed:   s.DanmakuSpeed,
@@ -175,6 +179,7 @@ func (a *app) current() settings {
 	return settings{
 		AutoNext:       a.autoNext,
 		HideLive:       a.hideLive,
+		Filter:         a.filter,
 		Danmaku:        !a.dmOff,
 		DanmakuSpeed:   dm.Speed,
 		DanmakuSize:    dm.Size,
@@ -232,12 +237,13 @@ type settingsPage int
 const (
 	settingsPlay settingsPage = iota
 	settingsDanmaku
+	settingsFilter
 	settingsHongguo
 	settingsAccount
 	settingsUpdate
 )
 
-var settingsPageNames = [...]string{"播放", "弹幕", "红果短剧", "账号", "更新"}
+var settingsPageNames = [...]string{"播放", "弹幕", "过滤", "红果短剧", "账号", "更新"}
 
 // openSettings opens the settings on page p rather than the mode's own.
 func (a *app) openSettings(p settingsPage) {
@@ -366,12 +372,6 @@ func (a *app) settingsBody(c *ui.Context) {
 		}
 		group("", func() {
 			row("连播", "播完自动下一个", func() { ui.Switch(c.Key("autoNext"), &a.autoNext).Label("连播开关") })
-			row("推荐不看直播", "推荐和精选里跳过直播间", func() {
-				if ui.Switch(c.Key("hideLive"), &a.hideLive).Label("推荐不看直播开关").Changed() && a.hideLive {
-					a.dropLive(a.feed)
-					a.dropLive(a.picks)
-				}
-			})
 			row("全局倍速", "切换及重启后保留，直播除外", func() {
 				labels := make([]string, len(speeds))
 				for i, speed := range speeds {
@@ -482,6 +482,8 @@ func (a *app) settingsBody(c *ui.Context) {
 				dm.Speed = dmValueFor(dmSpeedChoices, v, defaultDanmakuStyle.Speed)
 			})
 		})
+	case settingsFilter:
+		a.filterSettings(c, group, row)
 	case settingsHongguo:
 		group("", func() {
 			row("绕过系统代理", "红果接口和视频直连", func() {
