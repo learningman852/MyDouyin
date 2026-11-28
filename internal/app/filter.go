@@ -93,7 +93,34 @@ func (a *app) skips(p *page, v dy.Video) bool {
 	if !a.recommends(p) {
 		return false
 	}
-	return a.hideLive && v.Live != nil || a.filter.blocks(v)
+	return a.hideLive && v.Live != nil || a.filterFor(p).blocks(v)
+}
+
+// ttStartWords are the words TikTok's filter starts with: Chinese politics
+// and history stay out of For You. They can be removed like any other.
+var ttStartWords = []string{
+	"ccp", "chinese history", "china history", "chinese politics", "china politics",
+	"xi jinping", "xijinping", "mao zedong", "maozedong", "communist", "tiananmen",
+	"cultural revolution", "qing dynasty", "ming dynasty", "taiwan", "hong kong protest",
+	"uyghur", "geopolitic",
+	"政治", "历史", "共产党", "习近平", "毛泽东", "六四", "文革", "中共", "台湾", "香港",
+}
+
+// filterFor is the filter p's list keeps to: TikTok's For You has its own.
+func (a *app) filterFor(p *page) *videoFilter {
+	if p != nil && p == a.ttFeed {
+		return &a.ttFilter
+	}
+	return &a.filter
+}
+
+// liveFilter is the filter of the mode on screen, which the 过滤 page and
+// 不看这个作者 change.
+func (a *app) liveFilter() *videoFilter {
+	if a.isTikTok() {
+		return &a.ttFilter
+	}
+	return &a.filter
 }
 
 // pruneFiltered takes what the filters now block out of the recommendation
@@ -197,6 +224,7 @@ type filterState struct {
 	wordBox, authorBox                ui.Handle
 	likesBox, minSecBox, maxMinBox    ui.Handle
 	loaded                            bool // the number fields were filled from the settings
+	tt                                bool // ...from TikTok's filter
 }
 
 // filterInputFocused is whether one of the 过滤 page's fields has the focus,
@@ -212,7 +240,8 @@ func (a *app) blockAuthor(v dy.Video) {
 	if v.Author == "" {
 		return
 	}
-	a.filter.Authors = cleanWords(append(slices.Clone(a.filter.Authors), v.Author))
+	f := a.liveFilter()
+	f.Authors = cleanWords(append(slices.Clone(f.Authors), v.Author))
 	a.toast = "以后推荐里不再出现 @" + v.Author + "，可在 设置 → 过滤 里撤销"
 	a.step(1)
 	a.post(a.pruneFiltered)
@@ -221,11 +250,15 @@ func (a *app) blockAuthor(v dy.Video) {
 // filterSettings is the 过滤 page: what the recommendations leave out.
 func (a *app) filterSettings(c *ui.Context, group func(string, func()), row func(string, string, func())) {
 	fs := &a.filterUI
-	if !fs.loaded {
-		fs.likesText, fs.minSecText, fs.maxMinText = countText(a.filter.MinLikes), intText(a.filter.MinSec), intText(a.filter.MaxMin)
-		fs.loaded = true
+	tt := a.isTikTok()
+	f := a.liveFilter()
+	if !fs.loaded || fs.tt != tt {
+		fs.likesText, fs.minSecText, fs.maxMinText = countText(f.MinLikes), intText(f.MinSec), intText(f.MaxMin)
+		fs.wordText, fs.authorText = "", ""
+		fs.loaded, fs.tt = true, tt
 	}
-	before := a.filter
+	before := *f
+	before.Words, before.Authors = slices.Clone(f.Words), slices.Clone(f.Authors)
 	beforeLive := a.hideLive
 	input := func(key string, box *ui.Handle, text *string, width float32, placeholder, label string) ui.Element {
 		var in ui.Element
@@ -254,52 +287,58 @@ func (a *app) filterSettings(c *ui.Context, group func(string, func()), row func
 			}
 		})
 	}
-	ui.Text(c, "只作用于推荐、精选和引力场；关注、搜索、作者主页照常显示全部。").FontSize(12).TextColor(pal.faint).Margin(0, 4, 4, 4)
+	if tt {
+		ui.Text(c, "这是 TikTok 的过滤，只作用于 For You，和抖音的分开；切回抖音再打开这里改抖音的。关注、搜索、作者主页照常显示全部。").FontSize(12).TextColor(pal.faint).Margin(0, 4, 4, 4)
+	} else {
+		ui.Text(c, "这是抖音的过滤，只作用于推荐、精选和引力场，和 TikTok 的分开。关注、搜索、作者主页照常显示全部。").FontSize(12).TextColor(pal.faint).Margin(0, 4, 4, 4)
+	}
 	group("类型", func() {
 		row("不看直播", "跳过推荐里插进来的直播间", func() {
 			ui.Switch(c.Key("hideLive"), &a.hideLive).Label("不看直播开关")
 		})
-		row("不看广告", "跳过抖音标了广告的视频", func() {
-			ui.Switch(c.Key("filterAds"), &a.filter.Ads).Label("不看广告开关")
+		row("不看广告", onOff(tt, "跳过 TikTok 标了广告的视频", "跳过抖音标了广告的视频"), func() {
+			ui.Switch(c.Key("filterAds"), &f.Ads).Label("不看广告开关")
 		})
-		row("不看合集和短剧", "跳过属于合集、短剧系列的视频", func() {
-			ui.Switch(c.Key("filterMix"), &a.filter.Mix).Label("不看合集和短剧开关")
-		})
+		if !tt { // TikTok's list says nothing of a series
+			row("不看合集和短剧", "跳过属于合集、短剧系列的视频", func() {
+				ui.Switch(c.Key("filterMix"), &f.Mix).Label("不看合集和短剧开关")
+			})
+		}
 	})
 	group("数量与时长", func() {
 		row("点赞少于", "低于这个点赞数的不看，可写 5000、1万、2w，留空不限", func() {
 			if input("filterLikes", &fs.likesBox, &fs.likesText, 110, "不限", "最少点赞数").Changed() {
-				a.filter.MinLikes = parseCount(fs.likesText)
+				f.MinLikes = parseCount(fs.likesText)
 			}
 		})
 		row("短于（秒）", "比这更短的视频不看，留空不限", func() {
 			if input("filterMinSec", &fs.minSecBox, &fs.minSecText, 110, "不限", "最短秒数").Changed() {
-				a.filter.MinSec = parseCount(fs.minSecText)
+				f.MinSec = parseCount(fs.minSecText)
 			}
 		})
 		row("长于（分钟）", "比这更长的视频不看，留空不限", func() {
 			if input("filterMaxMin", &fs.maxMinBox, &fs.maxMinText, 110, "不限", "最长分钟数").Changed() {
-				a.filter.MaxMin = parseCount(fs.maxMinText)
+				f.MaxMin = parseCount(fs.maxMinText)
 			}
 		})
 	})
 	group("关键词与作者", func() {
 		row("屏蔽关键词", "文案、#话题、作者名、合集名里有就不看", func() {
 			if in := input("filterWord", &fs.wordBox, &fs.wordText, 230, "输入词，回车添加", "添加屏蔽关键词"); in.Submitted() && strings.TrimSpace(fs.wordText) != "" {
-				a.filter.Words = cleanWords(append(slices.Clone(a.filter.Words), fs.wordText))
+				f.Words = cleanWords(append(slices.Clone(f.Words), fs.wordText))
 				fs.wordText = ""
 			}
 		})
-		chips("filterWords", a.filter.Words, func(w []string) { a.filter.Words = cleanWords(w) })
+		chips("filterWords", f.Words, func(w []string) { f.Words = cleanWords(w) })
 		row("屏蔽作者", "填昵称或 uid；视频右侧「更多」里也能一键不看", func() {
 			if in := input("filterAuthor", &fs.authorBox, &fs.authorText, 230, "输入昵称，回车添加", "添加屏蔽作者"); in.Submitted() && strings.TrimSpace(fs.authorText) != "" {
-				a.filter.Authors = cleanWords(append(slices.Clone(a.filter.Authors), strings.TrimPrefix(strings.TrimSpace(fs.authorText), "@")))
+				f.Authors = cleanWords(append(slices.Clone(f.Authors), strings.TrimPrefix(strings.TrimSpace(fs.authorText), "@")))
 				fs.authorText = ""
 			}
 		})
-		chips("filterAuthors", a.filter.Authors, func(w []string) { a.filter.Authors = cleanWords(w) })
+		chips("filterAuthors", f.Authors, func(w []string) { f.Authors = cleanWords(w) })
 	})
-	if !a.filter.equal(before) || a.hideLive != beforeLive {
+	if !f.equal(before) || a.hideLive != beforeLive {
 		a.pruneFiltered()
 	}
 }

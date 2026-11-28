@@ -23,6 +23,8 @@ type settings struct {
 	HideLive       bool        `json:"hideLive,omitempty"` // the recommendations leave out live rooms
 	OnTop          bool        `json:"onTop,omitempty"`    // 窗口固定: the window stays over the others
 	Filter         videoFilter `json:"filter,omitempty"`   // what else they leave out
+	TTFilter       videoFilter `json:"ttFilter,omitempty"` // the same, for TikTok's For You
+	TTSeeded       bool        `json:"ttSeeded,omitempty"` // TikTok's words were started with ttStartWords once
 	Danmaku        bool        `json:"danmaku"`
 	DanmakuSpeed   float64     `json:"danmakuSpeed,omitempty"`
 	DanmakuSize    float32     `json:"danmakuSize,omitempty"`
@@ -70,7 +72,7 @@ func (s settings) equal(other settings) bool {
 	return s.AutoNext == other.AutoNext &&
 		s.HideLive == other.HideLive &&
 		s.OnTop == other.OnTop &&
-		s.Filter.equal(other.Filter) &&
+		s.Filter.equal(other.Filter) && s.TTFilter.equal(other.TTFilter) && s.TTSeeded == other.TTSeeded &&
 		s.Danmaku == other.Danmaku &&
 		s.DanmakuSpeed == other.DanmakuSpeed &&
 		s.DanmakuSize == other.DanmakuSize &&
@@ -127,6 +129,12 @@ func (a *app) loadSettings(file string) {
 	a.hideLive = s.HideLive
 	a.onTop = s.OnTop
 	a.filter = s.Filter
+	a.ttFilter = s.TTFilter
+	if !s.TTSeeded { // 小冯 doesn't watch Chinese politics or history on TikTok
+		a.ttFilter.Words = append(a.ttFilter.Words, ttStartWords...)
+	}
+	a.ttSeeded = true
+	a.ttFilter.Words, a.ttFilter.Authors = cleanWords(a.ttFilter.Words), cleanWords(a.ttFilter.Authors)
 	a.filter.Words, a.filter.Authors = cleanWords(a.filter.Words), cleanWords(a.filter.Authors)
 	a.autoNext, a.dmOff, a.quality, a.liveQuality, a.upd.auto = s.AutoNext, !s.Danmaku, s.Quality, s.LiveQuality, s.AutoUpdate
 	a.setDanmakuStyle(danmakuStyle{
@@ -184,6 +192,8 @@ func (a *app) current() settings {
 		HideLive:       a.hideLive,
 		OnTop:          a.onTop,
 		Filter:         a.filter,
+		TTFilter:       a.ttFilter,
+		TTSeeded:       a.ttSeeded,
 		Danmaku:        !a.dmOff,
 		DanmakuSpeed:   dm.Speed,
 		DanmakuSize:    dm.Size,

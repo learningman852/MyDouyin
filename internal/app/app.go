@@ -292,6 +292,8 @@ type app struct {
 	autoNext       bool          // 连播: the next video once one ends, rather than again
 	hideLive       bool          // 推荐不看直播: the recommendations leave out live rooms
 	filter         videoFilter   // what the recommendations leave out, the 过滤 page's
+	ttFilter       videoFilter   // the same for TikTok's For You, kept apart
+	ttSeeded       bool          // ttFilter was started with ttStartWords
 	onTop          bool          // 窗口固定: the window stays over the others
 	filterUI       filterState
 	dmOff          bool         // bullet comments hidden
