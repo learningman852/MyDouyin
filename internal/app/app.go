@@ -1434,9 +1434,6 @@ func (a *app) more(p *page) {
 				if v.ID != "" && existing[v.ID] {
 					continue
 				}
-				if a.seenFeed(p) && a.ttSeen[v.ID] {
-					continue
-				}
 				if a.skips(p, v) {
 					continue
 				}
@@ -2302,7 +2299,7 @@ func (a *app) watch(s *slot, at time.Duration) bool {
 	}
 	if at >= time.Second {
 		a.prefetchComments(s)
-		if a.seenFeed(a.cur()) {
+		if p := a.cur(); p != nil && (a.seenFeed(p) || a.seenFeed(p.from)) {
 			a.markTTSeen(s.v.ID)
 		}
 	}

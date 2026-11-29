@@ -93,7 +93,7 @@ func (a *app) skips(p *page, v dy.Video) bool {
 	if !a.recommends(p) {
 		return false
 	}
-	return a.hideLive && v.Live != nil || a.filterFor(p).blocks(v)
+	return a.hideLive && v.Live != nil || a.filterFor(p).blocks(v) || a.seenFeed(p) && v.ID != "" && a.ttSeen[v.ID]
 }
 
 // ttStartWords are the words TikTok's filter starts with: Chinese politics

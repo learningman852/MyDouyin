@@ -41,6 +41,10 @@ type StreamOptions struct {
 	Headers    map[string]string
 	DecryptKey []byte // optional 16-byte AES-128-CTR (cenc) key
 	Client     *http.Client
+	// HeadBytes is how much of a video's start the loopback proxy fetches
+	// ahead, vodHeadCacheSize when 0; the next video preloads more so it
+	// starts without waiting on the network.
+	HeadBytes int
 }
 
 type proxyRoute struct {
@@ -246,6 +250,10 @@ func (p *streamProxy) register(ctx context.Context, source string, headers map[s
 }
 
 func (p *streamProxy) registerOptions(ctx context.Context, source string, opts StreamOptions, vod bool) (string, func(), error) {
+	headSize := int64(vodHeadCacheSize)
+	if opts.HeadBytes > 0 {
+		headSize = int64(opts.HeadBytes)
+	}
 	if len(opts.DecryptKey) != 0 && len(opts.DecryptKey) != 16 {
 		return "", nil, errors.New("media: decrypt key must be 16 bytes")
 	}
@@ -300,7 +308,11 @@ func (p *streamProxy) registerOptions(ctx context.Context, source string, opts S
 	} else {
 		// Preflight check: verify the stream is reachable before starting the native
 		// player, and cache the initial HLS playlist so the player's first GET is free.
-		probeCtx, probeCancel := context.WithTimeout(ctx, 8*time.Second)
+		probeWait := 8 * time.Second
+		if headSize > vodHeadCacheSize {
+			probeWait = 30 * time.Second // a preload, in the background
+		}
+		probeCtx, probeCancel := context.WithTimeout(ctx, probeWait)
 		defer probeCancel()
 		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, source, nil)
 		if err != nil {
@@ -313,7 +325,7 @@ func (p *streamProxy) registerOptions(ctx context.Context, source string, opts S
 		wantPlaylist := ext == ".m3u8"
 		if !wantPlaylist {
 			if vod {
-				req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", vodHeadCacheSize-1))
+				req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", headSize-1))
 			} else {
 				req.Header.Set("Range", "bytes=0-0")
 			}
@@ -352,7 +364,7 @@ func (p *streamProxy) registerOptions(ctx context.Context, source string, opts S
 		} else if vod && !wantPlaylist {
 			if resp.StatusCode == http.StatusPartialContent {
 				total, hasTotal := parseContentRangeTotal(resp.Header.Get("Content-Range"))
-				head, rerr := io.ReadAll(io.LimitReader(resp.Body, vodHeadCacheSize))
+				head, rerr := io.ReadAll(io.LimitReader(resp.Body, headSize))
 				resp.Body.Close()
 				if rerr == nil && len(head) > 0 && hasTotal && total > 0 {
 					route.headData = head
@@ -366,8 +378,8 @@ func (p *streamProxy) registerOptions(ctx context.Context, source string, opts S
 						route.source = finalURL
 					}
 				}
-			} else if resp.StatusCode == http.StatusOK && resp.ContentLength > 0 && resp.ContentLength <= vodHeadCacheSize {
-				head, rerr := io.ReadAll(io.LimitReader(resp.Body, vodHeadCacheSize))
+			} else if resp.StatusCode == http.StatusOK && resp.ContentLength > 0 && resp.ContentLength <= headSize {
+				head, rerr := io.ReadAll(io.LimitReader(resp.Body, headSize))
 				resp.Body.Close()
 				if rerr == nil && int64(len(head)) == resp.ContentLength {
 					route.headData = head

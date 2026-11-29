@@ -10,13 +10,13 @@ import (
 // videos already watched, again and again (2026-11-29). What played on it is
 // kept, the newest ttSeenMax, across runs, and left out when it comes back.
 //
-// Douyin's 推荐 too (2026-11-29): it is told only while logged in, in
-// batches, and still repeats.
+// Douyin's 推荐, 精选 and 引力场 too (2026-11-29): it is told only while
+// logged in, in batches, and 引力场 reopens on the last run's cached ring.
 const ttSeenMax = 5000
 
 // seenFeed is whether p is a recommend feed that leaves out what was seen.
 func (a *app) seenFeed(p *page) bool {
-	return p != nil && (p == a.ttFeed || p == a.feed)
+	return a.recommends(p)
 }
 
 func (a *app) ttSeenFile() string {

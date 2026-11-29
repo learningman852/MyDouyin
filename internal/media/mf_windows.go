@@ -60,6 +60,10 @@ func PreloadVideo(source string, headers map[string]string) *WarmVideo {
 	return PreloadStream(context.Background(), source, StreamOptions{Headers: headers})
 }
 
+// preloadHeadBytes is how much of the next video is fetched ahead: some
+// seconds even at 4K, so flicking on does not stall (2026-11-29).
+const preloadHeadBytes = 6 << 20
+
 func PreloadStream(ctx context.Context, source string, opts StreamOptions) *WarmVideo {
 	if source == "" {
 		return nil
@@ -89,7 +93,7 @@ func PreloadStream(ctx context.Context, source string, opts StreamOptions) *Warm
 	}
 	go func() {
 		defer close(w.done)
-		pu, rel, rerr := localProxy.registerOptions(wctx, norm, StreamOptions{Headers: hdrCopy, DecryptKey: keyCopy, Client: opts.Client}, true)
+		pu, rel, rerr := localProxy.registerOptions(wctx, norm, StreamOptions{Headers: hdrCopy, DecryptKey: keyCopy, Client: opts.Client, HeadBytes: preloadHeadBytes}, true)
 		w.mu.Lock()
 		if w.closed {
 			w.mu.Unlock()
