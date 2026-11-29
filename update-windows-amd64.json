@@ -1,16 +1,16 @@
 {
-  "version": "0.2.48",
-  "notes": "- 清晰度默认改为最高（4K 档：每个视频放它有的最高清晰度）。之前没手动选过清晰度的会自动变成最高；选过的保持不变。",
-  "date": "2026-11-28T17:23:14Z",
-  "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.48-windows-amd64.tar.gz",
-  "size": 8729810,
-  "signature": "qdAaztSGG2IRZJhud1TTmlryV9FeVj0a+pqod1HtYKUcKbbhm8u5A3+ktYdWGrnQxQBeZnpisOLpDSbiDHM+Bg==",
+  "version": "0.2.49",
+  "notes": "- 下一个视频预加载从 256KB 加大到 6MB，切下一个不再顿一下（4K 也够几秒）。\n- 看过的视频在抖音推荐、精选、引力场里都跳过；引力场启动时恢复的上次缓存里看过的也去掉。",
+  "date": "2026-11-29T07:23:37Z",
+  "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.49-windows-amd64.tar.gz",
+  "size": 8729421,
+  "signature": "xLevZf10fTwJ1CCewxTxHzseat1Fsz7x7rL6NKSTGxyYghY9hpAIczcOubK/IH/tovPe7RrMBIPr8VfdLLKMAQ==",
   "deltas": [
     {
-      "from": "0.2.47",
-      "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.47-to-0.2.48-windows-amd64.delta",
-      "size": 186281,
-      "signature": "FbSN/A4iua26jopD5/fLlYgBWHh6QQ725a35JzNq8PYyriYwg+6+wO8A6fi+eAHFKHD+ao+ne072I2kjRsJmCQ=="
+      "from": "0.2.48",
+      "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates/mydouyin-0.2.48-to-0.2.49-windows-amd64.delta",
+      "size": 258794,
+      "signature": "ct540jVrgkDCi5WMLHCj09nf8GpWvBor6q3e+rckjS8eHYH/43xJMLDlPyJOu/upbiOgW8/caZvT+BnFJJNeDA=="
     }
   ]
 }
