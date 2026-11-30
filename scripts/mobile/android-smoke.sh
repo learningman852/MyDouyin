@@ -6,6 +6,10 @@ set -x
 out="${1:-out}"
 pkg=dev.margbug.mydouyin
 mkdir -p "$out"
+# A booted emulator is busy for a while (its system apps' first start): the
+# app's first minute then measures that rather than the app.
+sleep 60
+adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1 || true
 adb install -r -g build.noindex/android/*.apk || adb install -r build.noindex/android/*.apk
 adb shell wm size
 adb logcat -c
@@ -22,9 +26,9 @@ shot 10 04-playing-later
 adb shell input swipe $((w/2)) $((h*3/4)) $((w/2)) $((h/4)) 250
 shot 4 05-after-swipe
 shot 12 06-next-playing
-adb shell input tap $((w/2)) $((h/2))
+adb shell input tap $((w/2)) $((h*2/5))
 shot 3 07-after-tap-pause
-adb shell input tap $((w/2)) $((h/2))
+adb shell input tap $((w/2)) $((h*2/5))
 shot 8 08-resumed
 adb shell input swipe $((w/2)) $((h*3/4)) $((w/2)) $((h/4)) 250
 shot 15 09-third

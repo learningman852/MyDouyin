@@ -300,6 +300,12 @@ func (a *app) settingsDialog(c *ui.Context) {
 		// not render transparent over the rows behind them.
 		dlgTheme := *c.Theme()
 		dlgTheme.Background = pal.popover
+		if isMobile { // a phone's screen is the dialog's, its pages a row of tabs across the top
+			top, _, bottom, _ := c.SafeArea()
+			panel.Width(winW).Height(winH).Radius(0).Border(0, pal.popoverBd).Padding(top, 0, bottom, 0)
+			ui.Themed(c, &dlgTheme).Grow(1).Background(ui.Transparent).Children(func() { a.settingsMobile(c) })
+			return
+		}
 		ui.Themed(c, &dlgTheme).Grow(1).Background(ui.Transparent).Children(func() {
 			ui.Row(c).Grow(1).AlignItems(ui.Stretch).Children(func() {
 				ui.Column(c.Key("settings-nav")).Width(172).Padding(22, 12, 22, 12).Gap(2).
@@ -351,6 +357,43 @@ func (a *app) settingsDialog(c *ui.Context) {
 	a.settingsWasOpen = a.settingsOpen
 }
 
+// settingsMobile is the settings on a phone: a bar with the close button,
+// the pages as tabs under it, then the page scrolling.
+func (a *app) settingsMobile(c *ui.Context) {
+	ui.Column(c.Key("settings-m")).Grow(1).Children(func() {
+		ui.Row(c).Height(48).Padding(0, 6, 0, 16).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "设置").FontSize(17).FontWeight(700).TextColor(pal.strong).Grow(1)
+			if iconButton(c.Key("close"), iconClose, 20, pal.muted, "关闭设置").Clicked() {
+				a.settingsOpen = false
+			}
+		})
+		ui.ScrollHorizontal(c.Key("settings-m-nav")).Height(44).PaddingX(10).Gap(4).AlignItems(ui.Center).Role(ui.RoleTabList).Children(func() {
+			for i, name := range settingsPageNames {
+				p := settingsPage(i)
+				if p == settingsAccount && a.c == nil {
+					continue
+				}
+				on := p == a.settingsPage
+				b := ui.ButtonBase(c.Key("settings-nav-" + name)).Role(ui.RoleTab).AccessSelected(on).Label(name).
+					Height(36).PaddingX(14).Radius(18).AlignItems(ui.Center).FocusRing(false)
+				if on {
+					b.Background(pal.press)
+				}
+				b.Children(func() {
+					ui.Text(c, name).FontSize(14).FontWeight(onOff(on, 600, 400)).TextColor(onOff(on, pal.strong, pal.muted)).SingleLine()
+				})
+				if b.Clicked() {
+					a.settingsPage = p
+				}
+			}
+		})
+		ui.Box(c).Height(1).Background(pal.hairline)
+		ui.Scroll(c.Key(fmt.Sprint("settings-page", a.settingsPage))).Grow(1).Padding(4, 12, 32, 12).Children(func() {
+			a.settingsBody(c)
+		})
+	})
+}
+
 // settingsBody is the rows of the page chosen, in cards.
 func (a *app) settingsBody(c *ui.Context) {
 	rows := 0 // in the card being built, each after the first under a line
@@ -381,7 +424,7 @@ func (a *app) settingsBody(c *ui.Context) {
 		})
 	}
 	field := func(key string, box *ui.Handle, text *string, placeholder, label string) {
-		ui.Row(c.Key(key+"-wrap")).Width(230).Height(32).PaddingX(10).Radius(8).AlignItems(ui.Center).
+		ui.Row(c.Key(key+"-wrap")).Width(onOff(isMobile, float32(170), 230)).Height(32).PaddingX(10).Radius(8).AlignItems(ui.Center).
 			Background(pal.searchTint).Border(1, onOff(c.Focused(*box), pal.focusBorder, pal.searchBorder)).Children(func() {
 			in := ui.TextInputBase(c.Key(key), text).Bind(box).Grow(1).Placeholder(placeholder).FontSize(12.5).Label(label)
 			if in.Submitted() {
@@ -460,7 +503,7 @@ func (a *app) settingsBody(c *ui.Context) {
 				}
 			})
 			row("屏蔽词", "弹幕里有这些词就不显示，只存在这台电脑上", func() {
-				ui.Row(c.Key("dmBlock-wrap")).Width(230).Height(32).PaddingX(10).Radius(8).AlignItems(ui.Center).
+				ui.Row(c.Key("dmBlock-wrap")).Width(onOff(isMobile, float32(170), 230)).Height(32).PaddingX(10).Radius(8).AlignItems(ui.Center).
 					Background(pal.searchTint).Border(1, onOff(c.Focused(a.dmBlockBox), pal.focusBorder, pal.searchBorder)).Children(func() {
 					in := ui.TextInputBase(c.Key("dmBlock"), &a.dmBlockText).Bind(&a.dmBlockBox).Grow(1).Placeholder("输入词，回车添加").FontSize(12.5).Label("添加屏蔽词")
 					if in.Submitted() && strings.TrimSpace(a.dmBlockText) != "" {

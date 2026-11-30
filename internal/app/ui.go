@@ -1327,6 +1327,9 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 					a.toggleLater(s.v)
 				}
 			}
+			if isMobile { // a phone's video fills its screen, its sound the buttons on its side
+				return
+			}
 			if show[barPip] && iconButton(c.Key("pip"), iconPip, 17, onOff(a.pipOn, vid.accent, white), onOff(a.pipOn, "关闭小窗", "小窗")).Clicked() {
 				a.setPip(!a.pipOn)
 			}
@@ -1377,8 +1380,14 @@ func barFit(w float32, live bool) (show [barItems]bool) {
 	if live {
 		base = 20 + 32 + 180 + 51 + 51 + 33 + 32 + 32 + 6*6 + 24 // play, the live line, its 弹幕 and 互动
 	}
+	if isMobile { // no volume, 网页全屏 or 全屏 on a phone
+		base -= 33 + 32 + 32 + 3*6
+	}
 	room := w - base
 	for it := range barItems {
+		if isMobile && (it == barPip || it == barInput) {
+			continue
+		}
 		if live && it != barQuality && it != barClear && it != barPip && it != barDanmakuSet {
 			continue
 		}

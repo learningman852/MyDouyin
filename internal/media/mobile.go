@@ -244,7 +244,8 @@ func (l *Live) View() ui.NativeWebView {
 	if w == nil {
 		return nil
 	}
-	p, err := videoplayer.New(w, src, videoplayer.Options{Loop: loop})
+	// AutoPlay: Android's player drops a play before it is prepared.
+	p, err := videoplayer.New(w, src, videoplayer.Options{Loop: loop, AutoPlay: !paused})
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err != nil {
@@ -267,9 +268,22 @@ func (l *Live) View() ui.NativeWebView {
 func (l *Live) onState(s videoplayer.State) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	was := l.state.Ready
 	l.state = s
 	if l.closed || l.player == nil {
 		return
+	}
+	if s.Ready && !was {
+		// What was asked before it could play, which Android's player
+		// drops: the speed, then playing (or not, past its auto play).
+		if l.speed != 1 {
+			l.player.SetRate(l.speed)
+		}
+		if l.paused && s.Playing {
+			l.player.Pause()
+		} else if !l.paused && !s.Playing && !s.Ended {
+			l.player.Play()
+		}
 	}
 	if s.Ready && l.hasPending {
 		l.hasPending = false

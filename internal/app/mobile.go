@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"runtime"
@@ -89,8 +90,7 @@ func (a *app) mobileTabs() []mobileTab {
 	add("关注", a.follow)
 	add("朋友", a.friends)
 	add("直播", a.live)
-	add("短剧", a.drama)
-	add("引力场", a.home)
+	add("短剧", a.drama) // 引力场's rings need a desktop's room
 	return tabs
 }
 
@@ -128,6 +128,7 @@ func (a *app) mobileView(c *ui.Context, p *page) {
 					a.followsRow(c)
 				case a.isMine(p):
 					a.mineHeader(c)
+					a.mobileInboxRow(c)
 				case p.user != nil:
 					a.profileHeader(c, *p.user, false)
 				case len(p.users) > 0:
@@ -137,18 +138,56 @@ func (a *app) mobileView(c *ui.Context, p *page) {
 			}
 		})
 	})
-	if a.sheet != nil && p.plays() {
-		// A tap above the comments puts them away, as in Douyin's app.
+	var panel func()
+	switch {
+	case a.notes != nil:
+		panel = func() { a.notePanel(c, a.notes) }
+	case a.dms != nil:
+		panel = func() { a.dmPanel(c, a.dms) }
+	case a.sheet != nil && p.plays():
+		panel = func() { a.commentPanel(c, a.sheet) }
+	}
+	if panel != nil {
+		// A tap above the sheet puts it away, as in Douyin's app.
 		ui.Box(c.Key("m-comments-away")).Absolute().Top(0).Left(0).Right(0).Height(h * 0.34).ZIndex(49).
 			HandleInput(func(ev ui.InputEvent) bool {
 				if ev.Kind == ui.InputPointerUp && !ev.Canceled {
-					a.sheet = nil
+					switch {
+					case a.notes != nil:
+						a.notes = nil
+					case a.dms != nil:
+						a.dms = nil
+					default:
+						a.sheet = nil
+					}
 				}
 				return ev.Kind == ui.InputPointerDown || ev.Kind == ui.InputPointerUp
 			})
 		ui.Row(c.Key("m-comments")).Absolute().Left(0).Right(0).Bottom(0).Height(h * 0.66).ZIndex(50).
-			Justify(ui.Center).AlignItems(ui.Stretch).Children(func() { a.commentPanel(c, a.sheet) })
+			Justify(ui.Center).AlignItems(ui.Stretch).Children(panel)
 	}
+}
+
+// mobileInboxRow is 通知 and 私信 on 我的, as a phone's bar has no room for
+// their buttons.
+func (a *app) mobileInboxRow(c *ui.Context) {
+	if a.isTikTok() {
+		return
+	}
+	ui.Row(c.Key("m-inbox")).Height(44).PaddingX(16).Gap(10).AlignItems(ui.Center).Children(func() {
+		note := "通知"
+		if a.unread > 0 {
+			note = fmt.Sprintf("通知 %d", min(a.unread, 99))
+		}
+		if ui.Button(c.Key("m-notes"), note).Clicked() {
+			a.dms = nil
+			a.openNotes()
+		}
+		if ui.Button(c.Key("m-dms"), "私信").Clicked() {
+			a.notes = nil
+			a.openDMs()
+		}
+	})
 }
 
 func (a *app) mobileBar(c *ui.Context, p *page) {
@@ -409,4 +448,85 @@ func (a *app) mobileDiagLine() string {
 		line += " playerr " + strconv.Quote(err.Error())
 	}
 	return line
+}
+
+// hgMobilePlayer is Hongguo's player on a phone: the episode filling the
+// screen, its episodes and comments in a sheet from the bottom.
+func (a *app) hgMobilePlayer(c *ui.Context, h *hgApp, hp *hgPlayer) {
+	_, winH := c.Size()
+	ui.Row(c.Key("hg-player-row")).Grow(1).AlignItems(ui.Stretch).Children(func() { a.hgStage(c, h, hp) })
+	if !hp.drawerOpen {
+		return
+	}
+	ui.Box(c.Key("hg-m-drawer-away")).Absolute().Top(0).Left(0).Right(0).Height(winH * 0.36).ZIndex(49).
+		HandleInput(func(ev ui.InputEvent) bool {
+			if ev.Kind == ui.InputPointerUp && !ev.Canceled {
+				hp.drawerOpen = false
+			}
+			return ev.Kind == ui.InputPointerDown || ev.Kind == ui.InputPointerUp
+		})
+	ui.Row(c.Key("hg-m-drawer")).Absolute().Left(0).Right(0).Bottom(0).Height(winH * 0.64).ZIndex(50).
+		AlignItems(ui.Stretch).Children(func() { a.hgEpisodeDrawer(c, h, hp) })
+}
+
+// hgMobileTap is mobileTap for Hongguo's episodes.
+func (a *app) hgMobileTap(ev ui.InputEvent) bool {
+	switch ev.Kind {
+	case ui.InputPointerDown:
+		if ev.Button != 0 {
+			return false
+		}
+		a.m.down, a.m.downX, a.m.downY = true, ev.X, ev.Y
+		return true
+	case ui.InputPointerUp:
+		if !a.m.down {
+			return false
+		}
+		a.m.down = false
+		dx, dy := ev.X-a.m.downX, ev.Y-a.m.downY
+		switch {
+		case dy*dy > dx*dx && (dy > 48 || dy < -48):
+			if dy < 0 {
+				a.hgStepEpisode(1)
+			} else {
+				a.hgStepEpisode(-1)
+			}
+		case !ev.Canceled && dx*dx+dy*dy < 20*20:
+			a.hgTogglePlay()
+		}
+		return true
+	}
+	return false
+}
+
+// hgMobileControls is the rest of the player's bar on a phone, after play:
+// the clock, then 弹幕, the speed, the episodes and the comments.
+func (a *app) hgMobileControls(c *ui.Context, hp *hgPlayer, at, dur time.Duration) {
+	shown := at
+	if hp.dragging {
+		shown = time.Duration(float64(dur) * float64(hp.dragAt))
+	}
+	ui.Text(c, clock(shown)+" / "+clock(dur)).FontSize(12).FontWeight(500).TextColor(ui.RGBA(255, 255, 255, 0.85)).Margin(0, 4, 0, 4).SingleLine()
+	ui.Box(c).Grow(1)
+	if chip(c.Key("hg-danmaku"), "弹", !a.dmOff).Label(onOff(a.dmOff, "开启弹幕", "关闭弹幕")).Clicked() {
+		a.dmOff = !a.dmOff
+		if !a.dmOff && !hp.dmLoaded && !hp.dmLoading {
+			if ep, ok := hp.currentEpisode(); ok {
+				a.hgLoadDanmaku(hp, ep, at.Milliseconds(), "")
+			}
+		}
+	}
+	a.hgSpeedMenu(c, hp)
+	if chip(c.Key("hg-drawer-toggle"), "选集", hp.drawerOpen && hp.drawerTab == hgDrawerTabEpisodes).Label("选集").Clicked() {
+		hp.drawerOpen = !(hp.drawerOpen && hp.drawerTab == hgDrawerTabEpisodes)
+		hp.drawerTab = hgDrawerTabEpisodes
+	}
+	if chip(c.Key("hg-comments-toggle"), "评论", hp.drawerOpen && hp.drawerTab == hgDrawerTabComments).Label("评论").Clicked() {
+		if hp.drawerOpen && hp.drawerTab == hgDrawerTabComments {
+			hp.drawerOpen = false
+		} else {
+			hp.drawerOpen, hp.drawerTab = true, hgDrawerTabComments
+			a.hgEnsureActiveComments(hp)
+		}
+	}
 }

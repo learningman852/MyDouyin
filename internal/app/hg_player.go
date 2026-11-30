@@ -1347,6 +1347,10 @@ func (a *app) hgPlayerView(c *ui.Context, h *hgApp, p *hgPage) {
 		hp.drawerOpen = winW >= hgDrawerDefaultMinW
 		hp.drawerInit = true
 	}
+	if isMobile {
+		a.hgMobilePlayer(c, h, hp)
+		return
+	}
 
 	row := ui.Row(c.Key("hg-player-row")).Grow(1).AlignItems(ui.Stretch)
 	if !a.theater {
@@ -1368,7 +1372,7 @@ func (a *app) hgPlayerView(c *ui.Context, h *hgApp, p *hgPage) {
 
 func (a *app) hgStage(c *ui.Context, h *hgApp, hp *hgPlayer) {
 	radius := float32(12)
-	if a.theater && !hp.drawerOpen {
+	if a.theater && !hp.drawerOpen || isMobile {
 		radius = 0
 	}
 	box := ui.Box(c.Key("hg-stage")).Grow(1).Radius(radius).Clip().Background(ui.RGB(0, 0, 0))
@@ -1396,6 +1400,9 @@ func (a *app) hgStage(c *ui.Context, h *hgApp, hp *hgPlayer) {
 
 	box.Children(func() {
 		picture := ui.Box(c.Key("hg-picture")).Absolute().Top(0).Left(0).Right(0).Bottom(0).HandleInput(func(ev ui.InputEvent) bool {
+			if isMobile {
+				return a.hgMobileTap(ev)
+			}
 			switch {
 			case ev.Kind == ui.InputPointerDown && ev.Button == 0:
 				return true
@@ -1411,7 +1418,7 @@ func (a *app) hgStage(c *ui.Context, h *hgApp, hp *hgPlayer) {
 		px, py, over := box.PointerPosition()
 		overBar := over && bounds.H > 0 && py >= bounds.H-72
 		overOverlay := over && !a.clear && hp.hud.overlayHovered
-		pinned := hp.paused || hp.dragging || hp.loading || hp.listLoading || hp.dashUnsupported ||
+		pinned := isMobile || hp.paused || hp.dragging || hp.loading || hp.listLoading || hp.dashUnsupported ||
 			(len(hp.episodes) == 0 && (hp.series.IsUpcoming() || hp.listLoaded)) ||
 			hp.errInfo.Kind != hg.ErrKindNone || hp.listErr.Kind != hg.ErrKindNone ||
 			hp.qualityOpen || hp.speedOpen || hp.volumeOpen || hp.dmSettingsOpen || overBar || overOverlay
@@ -1621,6 +1628,10 @@ func (a *app) hgControls(c *ui.Context, hp *hgPlayer, at, dur time.Duration, w, 
 			}
 			if iconButton(c.Key("hg-toggle"), icon, 16, white, label).Clicked() {
 				a.hgTogglePlay()
+			}
+			if isMobile { // a phone's bar: the rest is a swipe away or the hardware's
+				a.hgMobileControls(c, hp, at, dur)
+				return
 			}
 			prev := iconButton(c.Key("hg-prev-ep"), iconBack, 15, onOff(hp.epIdx > 0, white, vid.faint), "上一集")
 			if hp.epIdx <= 0 {
@@ -1887,7 +1898,13 @@ func (a *app) hgEpisodeDrawer(c *ui.Context, h *hgApp, hp *hgPlayer) {
 		fav = h.hist.IsFavorited(hp.series.ID)
 	}
 
-	ui.Column(c.Key("hg-drawer")).Width(hgDrawerWidth).Radius(12).Clip().Background(pal.raised).Border(1, pal.cardBorder).Children(func() {
+	drawer := ui.Column(c.Key("hg-drawer"))
+	if isMobile { // a sheet across a phone's screen
+		drawer.Grow(1)
+	} else {
+		drawer.Width(hgDrawerWidth)
+	}
+	drawer.Radius(12).Clip().Background(pal.raised).Border(1, pal.cardBorder).Children(func() {
 		// Series header
 		ui.Column(c.Key("hg-drawer-head")).Padding(14, 14, 10, 16).Gap(8).Children(func() {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
