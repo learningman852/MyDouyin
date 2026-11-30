@@ -83,7 +83,7 @@ jobs:
           date; xcrun simctl install "$udid" "$app"
           bid="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")"
           exe="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Info.plist")"
-          xcrun simctl spawn "$udid" log stream --level debug --predicate "process == \"$exe\"" > out/ios-oslog.txt 2>&1 < /dev/null &
+          xcrun simctl spawn "$udid" log stream --predicate "process == \"$exe\" AND (category == \"app\" OR messageType == error OR messageType == fault)" > out/ios-oslog.txt 2>&1 < /dev/null &
           logpid=$!
           date; SIMCTL_CHILD_DY_AUTOSTEP=45 xcrun simctl launch --terminate-running-process \
             --stdout="$PWD/out/ios-stdout.txt" --stderr="$PWD/out/ios-stderr.txt" "$udid" "$bid" < /dev/null
