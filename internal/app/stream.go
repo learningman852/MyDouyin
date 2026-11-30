@@ -26,9 +26,11 @@ type videoPlayer interface {
 type streamPlayer struct {
 	live                 *media.Live
 	engine               *ui.VideoPlayer
+	view                 ui.NativeWebView // the phone's system player (media/mobile.go)
 	bitmap               *ui.Bitmap
 	layer                *media.Layer
 	native               bool
+	mobile               bool // played by the phone's system player through live.View
 	width, height        int
 	loop, paused, closed bool
 	err                  error
@@ -45,6 +47,10 @@ const noPictureFor = 20 * time.Second
 var errNoPicture = errors.New("media: the stream sent no picture for 20 s")
 
 func newStreamPlayer(live *media.Live, loop bool) (*streamPlayer, error) {
+	if isMobile {
+		live.SetLoop(loop)
+		return &streamPlayer{live: live, loop: loop, mobile: true}, nil
+	}
 	if vp := live.Player(); vp != nil {
 		live.SetLoop(loop) // through live, which a cancel may be closing
 		return &streamPlayer{live: live, engine: vp, loop: loop}, nil
@@ -69,13 +75,13 @@ func newNativePlayer(live *media.Live, loop bool) (*streamPlayer, error) {
 func (p *streamPlayer) Play() {
 	p.paused = false
 	p.lastUpdate = time.Time{}
-	if p.engine != nil {
+	if p.engine != nil || p.mobile {
 		p.live.Play()
 	}
 }
 func (p *streamPlayer) Pause() {
 	p.paused = true
-	if p.engine != nil {
+	if p.engine != nil || p.mobile {
 		p.live.Pause()
 	}
 }
@@ -87,11 +93,19 @@ func (p *streamPlayer) Err() error {
 	if p.engine != nil {
 		return p.engine.Err()
 	}
+	if p.mobile {
+		_, _, _, err := p.live.ViewState()
+		return err
+	}
 	return nil
 }
 func (p *streamPlayer) Size() (int, int) {
 	if p.engine != nil {
 		return p.engine.Size()
+	}
+	if p.mobile {
+		_, w, h, _ := p.live.ViewState()
+		return w, h
 	}
 	return p.width, p.height
 }
@@ -138,7 +152,7 @@ func (p *streamPlayer) update() {
 	if p.closed || (p.err != nil && !errors.Is(p.err, errNoPicture)) {
 		return
 	}
-	if p.engine != nil {
+	if p.engine != nil || p.mobile {
 		p.live.Sync()
 		return
 	}
@@ -222,6 +236,16 @@ func video(c *ui.Context, p videoPlayer) ui.Element {
 			s.live.Sync()
 			s.watch(time.Now())
 			return ui.Video(c, s.engine)
+		}
+		if s.mobile {
+			if s.view == nil && !s.closed {
+				s.view = s.live.View()
+			}
+			c.After(250 * time.Millisecond) // the clock and the picture's readiness come from the player
+			if s.view == nil {
+				return ui.Box(c)
+			}
+			return ui.WebView(c, s.view)
 		}
 		s.update()
 		if s.Playing() || s.live.Seeking() {

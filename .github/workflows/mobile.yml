@@ -1,0 +1,116 @@
+name: Mobile
+
+# Builds the phone apps: an unsigned .ipa (sign it with a sideloading tool and
+# your own Apple ID) and an installable .apk, then puts both on the
+# prerelease mobile-latest (or the pushed mobile-v* tag).
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["mobile-v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mobile-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Use the newest Xcode
+        run: |
+          xcode="$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+      - name: Patch MyGo's CLI
+        run: |
+          go mod download github.com/egoist/mygo
+          src="$(go list -m -f '{{.Dir}}' github.com/egoist/mygo)"
+          cp -R "$src" "$RUNNER_TEMP/mygo"
+          chmod -R u+w "$RUNNER_TEMP/mygo"
+          python3 scripts/mobile/patch-mygo.py "$RUNNER_TEMP/mygo"
+          go mod edit -replace "github.com/egoist/mygo=$RUNNER_TEMP/mygo"
+      - name: Build
+        env:
+          MYGO_IOS_UNSIGNED: "1"
+        run: go tool mygo build -platform ios
+      - name: Collect
+        run: |
+          ipa="$(ls build.noindex/ios-arm64/*.ipa | head -1)"
+          mkdir -p out && cp "$ipa" out/MyDouyin-ios.ipa
+          unzip -l out/MyDouyin-ios.ipa | head -20
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios
+          path: out/MyDouyin-ios.ipa
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Patch MyGo's CLI
+        run: |
+          go mod download github.com/egoist/mygo
+          src="$(go list -m -f '{{.Dir}}' github.com/egoist/mygo)"
+          cp -R "$src" "$RUNNER_TEMP/mygo"
+          chmod -R u+w "$RUNNER_TEMP/mygo"
+          python3 scripts/mobile/patch-mygo.py "$RUNNER_TEMP/mygo"
+          go mod edit -replace "github.com/egoist/mygo=$RUNNER_TEMP/mygo"
+      - name: Build
+        env:
+          MYGO_ANDROID_KEYSTORE_PASSWORD: mydouyin
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          echo "SDK $ANDROID_HOME NDK $ANDROID_NDK_HOME"
+          go tool mygo build -platform android
+      - name: Collect
+        run: |
+          ls -la build.noindex/android/
+          apk="$(ls build.noindex/android/*.apk | head -1)"
+          mkdir -p out && cp "$apk" out/MyDouyin-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: out/MyDouyin-android.apk
+
+  publish:
+    needs: [ios, android]
+    if: always() && (needs.ios.result == 'success' || needs.android.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la out
+          tag="mobile-latest"
+          if [[ "$GITHUB_REF" == refs/tags/mobile-v* ]]; then tag="$GITHUB_REF_NAME"; fi
+          if [ "$tag" = "mobile-latest" ]; then
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag -y || true
+          fi
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --prerelease --latest=false --title "MyDouyin 手机版 ($tag)" \
+              --notes "iOS：未签名 .ipa，请用 AltStore / Sideloadly / 爱思助手等自签工具安装（最低 iOS 17）。Android：.apk 直接安装（最低 Android 8.0）。构建自 ${GITHUB_SHA::7}。"
+          fi
+          gh release upload "$tag" out/* --repo "$GITHUB_REPOSITORY" --clobber

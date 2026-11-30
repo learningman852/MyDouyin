@@ -75,10 +75,10 @@ func (a *app) readGuestLiveRoom(ctx context.Context, chat *liveRoomView) {
 			return
 		}
 		if err == nil {
-			chat.view, err = a.win.NewWebView(mygo.WebViewOptions{URL: liveRoomURL(chat.room.WebRID), Page: mygo.PageOptions{
+			chat.view, err = a.win.NewWebView(mygo.WebViewOptions{URL: liveRoomURL(chat.room.WebRID), Page: webPage(mygo.PageOptions{
 				Untrusted: true, Session: mygo.NewEphemeralSession(), UserAgentSuffix: safariUA,
 				ContentRules: []*mygo.ContentRules{rules}, PreloadScript: liveBridge,
-			}})
+			})})
 		}
 		if err != nil {
 			chat.status = "直播消息暂不可用"
@@ -128,9 +128,9 @@ func (a *app) liveWritePage(ctx context.Context, chat *liveRoomView, gifts bool)
 			return
 		}
 		if chat.view == nil {
-			chat.view, err = a.win.NewWebView(mygo.WebViewOptions{URL: liveRoomURL(chat.room.WebRID), Page: mygo.PageOptions{
+			chat.view, err = a.win.NewWebView(mygo.WebViewOptions{URL: liveRoomURL(chat.room.WebRID), Page: webPage(mygo.PageOptions{
 				Untrusted: true, UserAgentSuffix: safariUA, ContentRules: []*mygo.ContentRules{rules},
-			}})
+			})})
 			if err != nil {
 				return
 			}

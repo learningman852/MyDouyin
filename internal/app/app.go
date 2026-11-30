@@ -236,6 +236,7 @@ func (h *stageHUD) want(s *slot, now time.Time, px, py float32, over, pinned boo
 // app is read and changed on the main thread: by the view, and by goroutines through post.
 type app struct {
 	win                 *mygo.Window
+	m                   mobileState // the phone's layout (mobile.go)
 	mainVideo, pipVideo nativeSurface
 	c                   *dy.Client
 	dir                 string
@@ -2566,6 +2567,11 @@ func Run() error {
 			Content:              ui.View(a.view),
 		})
 		a.applyThemeSource() // loadSettings ran before there was a window to apply it to
+		// Phones' players show in its native UI.
+		media.SetHostWindow(a.win)
+		if isMobile {
+			a.mobileStart()
+		}
 		if a.onTop {
 			a.win.SetAlwaysOnTop(true)
 		}
@@ -2600,7 +2606,9 @@ func Run() error {
 		default:
 			a.startDouyinServices()
 		}
-		a.watchUpdates()
+		if !isMobile { // stores update phones' apps
+			a.watchUpdates()
+		}
 		if f := settingsFile(); f != "" {
 			stalls := filepath.Join(filepath.Dir(f), "main-thread-stall.txt")
 			go watchMainThread(context.Background(), func(fn func()) { go mygo.RunOnMain(fn) }, stalls, mainStallAfter)

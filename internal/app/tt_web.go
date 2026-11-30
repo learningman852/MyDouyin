@@ -65,7 +65,7 @@ func (w *ttWeb) open(u string) error {
 	}
 	v, err := w.a.win.NewWebView(mygo.WebViewOptions{
 		URL:  u,
-		Page: pageOpts,
+		Page: webPage(pageOpts),
 	})
 	if err != nil {
 		return err

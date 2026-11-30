@@ -76,7 +76,7 @@ func (w *web) open(url string) error {
 	if w.a.win == nil {
 		return errors.New("窗口还没打开")
 	}
-	v, err := w.a.win.NewWebView(mygo.WebViewOptions{URL: url, Page: mygo.PageOptions{UserAgentSuffix: safariUA}})
+	v, err := w.a.win.NewWebView(mygo.WebViewOptions{URL: url, Page: webPage(mygo.PageOptions{UserAgentSuffix: safariUA})})
 	if err != nil {
 		return err
 	}
@@ -319,7 +319,7 @@ func wholeRead(list func() ([]mygo.Cookie, error), mark func() error) ([]mygo.Co
 // douyinCookies are the store's douyin.com cookies, from a whole read.
 func douyinCookies() ([]mygo.Cookie, error) {
 	var mark func() error
-	if runtime.GOOS == "darwin" {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" { // WebKit's store
 		mark = func() error { return mygo.Cookies.Set(readMark) }
 	}
 	all, err := wholeRead(func() ([]mygo.Cookie, error) { return mygo.Cookies.List(mygo.CookieFilter{}) }, mark)

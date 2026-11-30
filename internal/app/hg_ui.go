@@ -23,6 +23,10 @@ func (a *app) hgView(c *ui.Context) {
 	_, winH := c.Size()
 	ui.Box(c.Key("hg-root")).Fill().Children(func() {
 		a.mainVideo.background(c, pal.bg)
+		if isMobile {
+			a.hgMobileView(c, h)
+			return
+		}
 		if a.theater && a.hgPlaying() {
 			ui.Row(c.Key("hg-theater-row")).Fill().AlignItems(ui.Stretch).Children(func() {
 				a.hgPlayerView(c, h, h.top())

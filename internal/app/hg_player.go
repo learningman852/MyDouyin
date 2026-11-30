@@ -296,6 +296,9 @@ func (hp *hgPlayer) duration() time.Duration {
 		if sp, ok := hp.pl.vp.(*streamPlayer); ok && sp.engine != nil && sp.engine.Duration() > 0 {
 			return sp.engine.Duration()
 		}
+		if sp, ok := hp.pl.vp.(*streamPlayer); ok && sp.mobile && sp.live.ViewDuration() > 0 {
+			return sp.live.ViewDuration()
+		}
 		if cp, ok := hp.pl.vp.(hgClockPlayer); ok && cp.Duration() > 0 {
 			return cp.Duration()
 		}
@@ -325,6 +328,9 @@ func (hp *hgPlayer) ended(at, dur time.Duration) bool {
 		return true
 	}
 	if sp, ok := hp.pl.vp.(*streamPlayer); ok && sp.engine != nil && sp.engine.Ended() {
+		return true
+	}
+	if sp, ok := hp.pl.vp.(*streamPlayer); ok && sp.mobile && sp.live.ViewEnded() {
 		return true
 	}
 	if dur > 2*time.Second && at >= dur-300*time.Millisecond {

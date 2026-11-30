@@ -206,6 +206,10 @@ func (a *app) view(c *ui.Context) {
 			})
 		}
 		a.mainVideo.background(c, pal.bg)
+		if isMobile {
+			a.mobileView(c, p)
+			return
+		}
 		if a.theater && p.plays() { // 网页全屏: the video filling the window, its comments beside it once opened
 			ui.Row(c.Key("theater-row")).Fill().AlignItems(ui.Stretch).Children(func() {
 				a.stage(c, p)
@@ -867,6 +871,9 @@ func (a *app) stage(c *ui.Context, p *page) {
 	})
 	box.Children(func() {
 		picture := ui.Box(c.Key("picture")).Absolute().Top(0).Left(0).Right(0).Bottom(0).HandleInput(func(ev ui.InputEvent) bool {
+			if isMobile {
+				return a.mobileTap(ev)
+			}
 			switch {
 			case ev.Kind == ui.InputPointerDown && ev.Button == 0:
 				return true // taking the press is what brings its release here
@@ -898,7 +905,7 @@ func (a *app) stage(c *ui.Context, p *page) {
 		px, py, over := box.PointerPosition()
 		overBar := over && bounds.H > 0 && py >= bounds.H-68
 		overOverlay := over && !a.clear && a.stageHUD.overlayHovered
-		pinned := a.paused || a.dragging || a.listen || a.pipOn ||
+		pinned := isMobile || a.paused || a.dragging || a.listen || a.pipOn ||
 			a.qualityOpen || a.speedOpen || a.volumeOpen || a.dmSettingsOpen || a.moreOpen || a.shareOpen ||
 			c.Focused(a.dmBox) || overBar || overOverlay
 		wantControls, hideIn := a.stageHUD.want(s, now, px, py, over, pinned)
@@ -2018,7 +2025,7 @@ var copyText = func(text string) error { return mygo.Clipboard.Write(transfer.Te
 
 // commentPanel is the comments of the video beside it, loaded a page at a time.
 func (a *app) commentPanel(c *ui.Context, sh *sheet) {
-	ui.Column(c.Key("comments")).Width(360).Radius(12).Clip().Background(pal.raised).Children(func() {
+	ui.Column(c.Key("comments")).Width(commentPanelWidth(c)).Radius(12).Clip().Background(pal.raised).Children(func() {
 		ui.Row(c).Padding(10, 8, 6, 16).Gap(18).AlignItems(ui.Center).Children(func() {
 			tab := func(label string, on bool) bool {
 				b := ui.ButtonBase(c.Key(label)).Column().Gap(4).AlignItems(ui.Center).FocusRing(false).Label(label)

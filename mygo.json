@@ -7,5 +7,23 @@
     "publicKey": "K7fw7HfTPKugvI+7VH/iGeLcKzA3fywLDTQXrlTItw8=",
     "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates",
     "deltas": 1
+  },
+  "ios": {
+    "minimumSystemVersion": "17.0",
+    "orientations": [
+      "portrait"
+    ],
+    "infoPlist": {
+      "NSAppTransportSecurity": {
+        "NSAllowsArbitraryLoads": true,
+        "NSAllowsArbitraryLoadsForMedia": true,
+        "NSAllowsLocalNetworking": true
+      }
+    }
+  },
+  "android": {
+    "minSdk": 26,
+    "keystore": "mobile/android-release.p12",
+    "keyAlias": "mydouyin"
   }
 }

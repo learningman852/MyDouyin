@@ -62,6 +62,10 @@ func videoPictureReady(p videoPlayer) bool {
 		if s.engine != nil {
 			return s.engine.Ready()
 		}
+		if s.mobile {
+			ready, _, _, _ := s.live.ViewState()
+			return ready
+		}
 		if s.native {
 			return s.layer != nil && s.layer.Ready()
 		}
