@@ -45,10 +45,10 @@ jobs:
         run: |
           go tool mygo build -platform ios/simulator
           ls -la build.noindex/ios-simulator/
-      - name: Run on the simulator
+      - name: Boot a simulator
+        timeout-minutes: 20
         run: |
           mkdir -p out
-          app="$(ls -d build.noindex/ios-simulator/*.app | head -1)"
           udid="$(xcrun simctl list devices available -j | python3 -c '
           import json,sys,re
           d=json.load(sys.stdin)["devices"]
@@ -60,19 +60,29 @@ jobs:
               if v<(17,0): continue
               for x in devs:
                   if x["name"].startswith("iPhone") and "Pro" in x["name"] and "Max" not in x["name"]:
-                      if best is None or v>best[0]: best=(v,x["udid"],x["name"])
+                      k=(v<(19,0),v) # iOS 17/18 boot faster on Intel than 26
+                      if best is None or k>best[0]: best=(k,x["udid"],x["name"])
           print(best[1]); print(best, file=sys.stderr)
           ')"
-          echo "device $udid"
-          xcrun simctl boot "$udid"
-          xcrun simctl bootstatus "$udid" -b
-          xcrun simctl install "$udid" "$app"
+          echo "UDID=$udid" >> "$GITHUB_ENV"
+          date; xcrun simctl boot "$udid"
+          date; xcrun simctl bootstatus "$udid" -b
+          date
+      - name: Run on the simulator
+        timeout-minutes: 12
+        run: |
+          set -x
+          app="$(ls -d build.noindex/ios-simulator/*.app | head -1)"
+          udid="$UDID"
+          date; xcrun simctl install "$udid" "$app"
           bid="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")"
           exe="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Info.plist")"
-          xcrun simctl spawn "$udid" log stream --level debug --predicate "process == \"$exe\"" > out/ios-oslog.txt 2>&1 &
-          SIMCTL_CHILD_DY_AUTOSTEP=45 xcrun simctl launch --terminate-running-process \
-            --stdout="$PWD/out/ios-stdout.txt" --stderr="$PWD/out/ios-stderr.txt" "$udid" "$bid"
-          shot() { sleep "$1"; xcrun simctl io "$udid" screenshot "out/ios-$2.png" || true; }
+          xcrun simctl spawn "$udid" log stream --level debug --predicate "process == \"$exe\"" > out/ios-oslog.txt 2>&1 < /dev/null &
+          logpid=$!
+          date; SIMCTL_CHILD_DY_AUTOSTEP=45 xcrun simctl launch --terminate-running-process \
+            --stdout="$PWD/out/ios-stdout.txt" --stderr="$PWD/out/ios-stderr.txt" "$udid" "$bid" < /dev/null
+          date
+          shot() { sleep "$1"; xcrun simctl io "$udid" screenshot "out/ios-$2.png" < /dev/null || true; date; }
           shot 12 01-start
           shot 15 02-feed
           shot 15 03-playing
@@ -81,9 +91,9 @@ jobs:
           shot 15 06-next-playing
           shot 30 07-third
           shot 30 08-later
-          xcrun simctl spawn "$udid" launchctl list | grep -i "$bid" && echo "app alive" || echo "app NOT running"
-          ls ~/Library/Logs/DiagnosticReports/ | grep -i "$exe" && cp ~/Library/Logs/DiagnosticReports/*"$exe"* out/ || true
-          kill %1 || true
+          xcrun simctl spawn "$udid" launchctl list < /dev/null | grep -i "$bid" && echo "app alive" || echo "app NOT running"
+          cp ~/Library/Logs/DiagnosticReports/*"$exe"* out/ 2>/dev/null || true
+          kill $logpid || true
           ls -la out
       - uses: actions/upload-artifact@v4
         if: always()

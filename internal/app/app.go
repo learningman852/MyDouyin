@@ -1336,6 +1336,10 @@ func (a *app) escape() {
 				hp.qualityOpen, hp.speedOpen, hp.volumeOpen, hp.dmSettingsOpen = false, false, false, false
 				return
 			}
+			if isMobile && hp.drawerOpen { // the phone's sheet of episodes or comments
+				hp.drawerOpen = false
+				return
+			}
 		}
 		if a.hg != nil && a.hg.root == hgRootOrbit && len(a.hg.stack) == 0 && a.hg.orbit.hotOpen {
 			a.hg.orbit.hotOpen = false
