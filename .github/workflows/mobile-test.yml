@@ -147,7 +147,7 @@ jobs:
           api-level: ${{ inputs.android-api }}
           arch: x86_64
           target: default
-          profile: pixel_6
+          profile: Nexus 4 # 768x1280: the emulator draws in software
           disable-animations: true
           cores: 4
           ram-size: 4096M

@@ -10,10 +10,8 @@ mkdir -p "$out"
 # app's first minute then measures that rather than the app.
 sleep 60
 adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1 || true
-# The emulator draws in software: a smaller screen draws in a quarter of
-# the time, and its ANR dialogs (slow frames, not a hung app) stay away.
-adb shell wm size 720x1600
-adb shell wm density 320
+# The emulator draws in software, slowly: its ANR dialogs (slow frames, not
+# a hung app) stay away.
 adb shell settings put global hide_error_dialogs 1
 adb install -r -g build.noindex/android/*.apk || adb install -r build.noindex/android/*.apk
 adb shell wm size
