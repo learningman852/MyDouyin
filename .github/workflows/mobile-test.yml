@@ -10,6 +10,12 @@ on:
       platforms:
         description: "ios, android or both"
         default: both
+      android-api:
+        description: "the emulator's API level"
+        default: "34"
+      android-gpu:
+        description: "the emulator's -gpu mode"
+        default: swiftshader_indirect
 
 permissions:
   contents: read
@@ -138,14 +144,14 @@ jobs:
       - name: Run on the emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
+          api-level: ${{ inputs.android-api }}
           arch: x86_64
           target: default
           profile: pixel_6
           disable-animations: true
           cores: 4
           ram-size: 4096M
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-boot-anim
+          emulator-options: -no-window -gpu ${{ inputs.android-gpu }} -no-snapshot -no-boot-anim
           script: bash scripts/mobile/android-smoke.sh out
       - uses: actions/upload-artifact@v4
         if: always()

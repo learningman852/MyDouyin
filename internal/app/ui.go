@@ -1105,6 +1105,14 @@ func (a *app) playbackStatus(c *ui.Context, s *slot) {
 	if err == nil {
 		return
 	}
+	if isMobile && s.vp != nil && s.vp.Err() != nil && s.v.Live == nil && !s.smart && videoQuality(s.v, a.quality).URL != s.v.PlayURL {
+		// The definition chosen may be H.265, which not every phone
+		// decodes: 智能's H.264 once, before telling it cannot play.
+		s.smart = true
+		a.release(s)
+		a.prepare(s)
+		return
+	}
 	msg := "视频暂时无法播放"
 	switch {
 	case errors.Is(err, dy.ErrLiveEnded):

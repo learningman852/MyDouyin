@@ -40,6 +40,7 @@ type slot struct {
 	err         error
 	liveFreshAt time.Time // when LiveRoom last refreshed this live slot's streams
 	liveFrom    int       // the first of liveCandidates to open: those before showed no picture
+	smart       bool      // a phone's player could not play the definition chosen: 智能's H.264 instead
 	saved       string    // what saving to Downloads came to: "" before the click
 
 	liking, saving bool // a like or a save of it on its way to Douyin
@@ -1730,6 +1731,9 @@ func (a *app) prepare(s *slot) {
 	s.cancel = cancel
 	s.loadGen++
 	gen, v, quality, resume, from, cached := s.loadGen, s.v, a.quality, s.resume, s.liveFrom, s.cached
+	if s.smart {
+		quality = "智能"
+	}
 	var fetchLive func(context.Context, string) (dy.Video, error)
 	if v.Live != nil {
 		quality = a.liveQuality
