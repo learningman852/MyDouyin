@@ -1,7 +1,11 @@
 package app
 
 import (
+	"log"
+	"os"
 	"runtime"
+	"strconv"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -48,6 +52,7 @@ func (a *app) mobileStart() {
 	if a.mode != modeHongguo && len(a.pages) == 1 && a.pages[0] == a.home && a.feed != nil {
 		a.pages = []*page{a.feed}
 	}
+	go a.mobileDiag()
 	mygo.Power.OnSuspend(func() {
 		a.post(func() {
 			if !a.paused {
@@ -340,4 +345,68 @@ func (a *app) hgMobileView(c *ui.Context, h *hgApp) {
 			}
 		})
 	})
+}
+
+// mobileDiag logs, every few seconds of the app's first minutes, what the
+// video showing does: the logs of a simulator or of adb logcat (tag mygo)
+// are how a phone's build is checked. DY_AUTOSTEP=n (the simulator's
+// SIMCTL_CHILD_DY_AUTOSTEP) also goes to the next video every n seconds,
+// a swipe no simulator's tool makes.
+func (a *app) mobileDiag() {
+	step, _ := strconv.Atoi(os.Getenv("DY_AUTOSTEP"))
+	start := time.Now()
+	lastStep := start
+	for i := 0; time.Since(start) < 4*time.Minute; i++ {
+		time.Sleep(5 * time.Second)
+		doStep := step > 0 && time.Since(lastStep) >= time.Duration(step)*time.Second
+		if doStep {
+			lastStep = time.Now()
+		}
+		a.post(func() {
+			log.Printf("mobile diag: %s", a.mobileDiagLine())
+			if doStep {
+				log.Printf("mobile diag: auto step")
+				a.step(1)
+			}
+		})
+	}
+}
+
+func (a *app) mobileDiagLine() string {
+	if a.mode == modeHongguo {
+		return "mode hongguo"
+	}
+	if len(a.pages) == 0 {
+		return "no page"
+	}
+	p := a.cur()
+	line := "page " + strconv.Quote(p.title) + " idx " + strconv.Itoa(p.idx) + "/" + strconv.Itoa(len(p.list))
+	if p.msg != "" {
+		line += " msg " + strconv.Quote(p.msg)
+	}
+	if a.paused {
+		line += " paused"
+	}
+	if p.idx >= len(p.list) {
+		return line
+	}
+	s := p.list[p.idx]
+	line += " video " + s.v.ID
+	if s.err != nil {
+		line += " err " + strconv.Quote(s.err.Error())
+	}
+	sp, ok := s.vp.(*streamPlayer)
+	if !ok || sp == nil || sp.live == nil {
+		return line + " no player"
+	}
+	ready, w, h, err := sp.live.ViewState()
+	line += " ready " + strconv.FormatBool(ready) + " " + strconv.Itoa(w) + "x" + strconv.Itoa(h) +
+		" at " + sp.live.Position().Round(100*time.Millisecond).String() + "/" + sp.live.ViewDuration().Round(time.Second).String()
+	if sp.view == nil {
+		line += " no view"
+	}
+	if err != nil {
+		line += " playerr " + strconv.Quote(err.Error())
+	}
+	return line
 }

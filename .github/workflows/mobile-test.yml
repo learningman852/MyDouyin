@@ -1,0 +1,142 @@
+name: Mobile test
+
+# Runs the phone builds on an iOS Simulator (macOS, x86_64) and an Android
+# emulator (x86_64), and keeps screenshots and logs of their first minutes as
+# the artifacts ios-test and android-test.
+
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "ios, android or both"
+        default: both
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    if: inputs.platforms != 'android'
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Use the newest Xcode
+        run: |
+          xcode="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+          xcrun simctl list runtimes
+      - name: Patch MyGo's CLI
+        run: |
+          go mod download github.com/egoist/mygo
+          src="$(go list -m -f '{{.Dir}}' github.com/egoist/mygo)"
+          cp -R "$src" "$RUNNER_TEMP/mygo"
+          chmod -R u+w "$RUNNER_TEMP/mygo"
+          python3 scripts/mobile/patch-mygo.py "$RUNNER_TEMP/mygo"
+          go mod edit -replace "github.com/egoist/mygo=$RUNNER_TEMP/mygo"
+      - name: Build for the simulator
+        env:
+          MYGO_IOS_SIM_ARCH: amd64
+        run: |
+          go tool mygo build -platform ios/simulator
+          ls -la build.noindex/ios-simulator/
+      - name: Run on the simulator
+        run: |
+          mkdir -p out
+          app="$(ls -d build.noindex/ios-simulator/*.app | head -1)"
+          udid="$(xcrun simctl list devices available -j | python3 -c '
+          import json,sys,re
+          d=json.load(sys.stdin)["devices"]
+          best=None
+          for rt,devs in d.items():
+              m=re.search(r"iOS-(\d+)-(\d+)",rt)
+              if not m: continue
+              v=(int(m.group(1)),int(m.group(2)))
+              if v<(17,0): continue
+              for x in devs:
+                  if x["name"].startswith("iPhone") and "Pro" in x["name"] and "Max" not in x["name"]:
+                      if best is None or v>best[0]: best=(v,x["udid"],x["name"])
+          print(best[1]); print(best, file=sys.stderr)
+          ')"
+          echo "device $udid"
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl install "$udid" "$app"
+          bid="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")"
+          exe="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Info.plist")"
+          xcrun simctl spawn "$udid" log stream --level debug --predicate "process == \"$exe\"" > out/ios-oslog.txt 2>&1 &
+          SIMCTL_CHILD_DY_AUTOSTEP=45 xcrun simctl launch --terminate-running-process \
+            --stdout="$PWD/out/ios-stdout.txt" --stderr="$PWD/out/ios-stderr.txt" "$udid" "$bid"
+          shot() { sleep "$1"; xcrun simctl io "$udid" screenshot "out/ios-$2.png" || true; }
+          shot 12 01-start
+          shot 15 02-feed
+          shot 15 03-playing
+          shot 10 04-playing-later
+          shot 15 05-after-autostep
+          shot 15 06-next-playing
+          shot 30 07-third
+          shot 30 08-later
+          xcrun simctl spawn "$udid" launchctl list | grep -i "$bid" && echo "app alive" || echo "app NOT running"
+          ls ~/Library/Logs/DiagnosticReports/ | grep -i "$exe" && cp ~/Library/Logs/DiagnosticReports/*"$exe"* out/ || true
+          kill %1 || true
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-test
+          path: out/
+
+  android:
+    if: inputs.platforms != 'ios'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Patch MyGo's CLI
+        run: |
+          go mod download github.com/egoist/mygo
+          src="$(go list -m -f '{{.Dir}}' github.com/egoist/mygo)"
+          cp -R "$src" "$RUNNER_TEMP/mygo"
+          chmod -R u+w "$RUNNER_TEMP/mygo"
+          python3 scripts/mobile/patch-mygo.py "$RUNNER_TEMP/mygo"
+          go mod edit -replace "github.com/egoist/mygo=$RUNNER_TEMP/mygo"
+      - name: Build for x86_64
+        env:
+          MYGO_ANDROID_KEYSTORE_PASSWORD: mydouyin
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          go tool mygo build -platform android/amd64
+          ls -la build.noindex/android/
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-boot-anim
+          script: bash scripts/mobile/android-smoke.sh out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-test
+          path: out/
