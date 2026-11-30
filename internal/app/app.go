@@ -2498,7 +2498,7 @@ func Run() error {
 	// renew the device's signing keys, which Douyin then holds the other's
 	// writes against, answering 用户未登录 and ending the session (2026-11-17,
 	// a login lost after test builds ran beside the installed app).
-	if !mygo.App.RequestSingleInstanceLock() {
+	if !isMobile && !mygo.App.RequestSingleInstanceLock() { // a phone runs one app by itself
 		log.Println("douyin: already running")
 		return nil
 	}

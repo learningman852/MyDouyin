@@ -133,6 +133,14 @@ func (a *app) mobileView(c *ui.Context, p *page) {
 		})
 	})
 	if a.sheet != nil && p.plays() {
+		// A tap above the comments puts them away, as in Douyin's app.
+		ui.Box(c.Key("m-comments-away")).Absolute().Top(0).Left(0).Right(0).Height(h * 0.34).ZIndex(49).
+			HandleInput(func(ev ui.InputEvent) bool {
+				if ev.Kind == ui.InputPointerUp && !ev.Canceled {
+					a.sheet = nil
+				}
+				return ev.Kind == ui.InputPointerDown || ev.Kind == ui.InputPointerUp
+			})
 		ui.Row(c.Key("m-comments")).Absolute().Left(0).Right(0).Bottom(0).Height(h * 0.66).ZIndex(50).
 			Justify(ui.Center).AlignItems(ui.Stretch).Children(func() { a.commentPanel(c, a.sheet) })
 	}
