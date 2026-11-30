@@ -530,3 +530,16 @@ func (a *app) hgMobileControls(c *ui.Context, hp *hgPlayer, at, dur time.Duratio
 		}
 	}
 }
+
+// mobileDark is whether a phone shows a video now, which it does dark, as
+// Douyin's app: the black around the picture is the window's own, which the
+// player's view, under the content, leaves showing.
+func (a *app) mobileDark() bool {
+	if !isMobile {
+		return false
+	}
+	if a.mode == modeHongguo {
+		return a.hgPlaying()
+	}
+	return len(a.pages) > 0 && a.cur().plays()
+}

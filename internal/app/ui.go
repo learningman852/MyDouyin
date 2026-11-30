@@ -63,7 +63,7 @@ var (
 )
 
 func (a *app) view(c *ui.Context) {
-	pal = paletteFor(a.orbitIsDark(), a.mode)
+	pal = paletteFor(a.orbitIsDark() || a.mobileDark(), a.mode)
 	t := onOff(pal.dark, baseDark, baseLight)
 	t.Background, t.Text, t.TextMuted = ui.Color{}, pal.text, pal.muted
 	if a.win != nil && a.winBg != pal.bgHex { // what shows as the window resizes, before a frame

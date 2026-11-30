@@ -10,6 +10,11 @@ mkdir -p "$out"
 # app's first minute then measures that rather than the app.
 sleep 60
 adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1 || true
+# The emulator draws in software: a smaller screen draws in a quarter of
+# the time, and its ANR dialogs (slow frames, not a hung app) stay away.
+adb shell wm size 720x1600
+adb shell wm density 320
+adb shell settings put global hide_error_dialogs 1
 adb install -r -g build.noindex/android/*.apk || adb install -r build.noindex/android/*.apk
 adb shell wm size
 adb logcat -c
@@ -35,7 +40,7 @@ shot 15 09-third
 # The settings and the comments, as a finger opens them.
 adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 && adb pull /sdcard/ui.xml "$out/android-ui.xml" || true
 shot 20 10-later
-# 设置, the gear at the top bar's right end (pixel 6: 1080x2400).
+# 设置, the gear at the top bar's right end.
 adb shell input tap $((w*95/100)) $((h*78/1000))
 shot 4 11-settings
 adb shell input keyevent KEYCODE_BACK
