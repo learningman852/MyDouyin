@@ -6,6 +6,11 @@ name: Mobile
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the build to GitHub Releases
+        type: boolean
+        default: true
   push:
     tags: ["mobile-v*"]
 
@@ -56,6 +61,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Restore Android signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          : "${ANDROID_KEYSTORE_BASE64:?ANDROID_KEYSTORE_BASE64 is required}"
+          umask 077
+          mkdir -p mobile
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > mobile/android-release.p12
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -74,10 +87,11 @@ jobs:
           go mod edit -replace "github.com/egoist/mygo=$RUNNER_TEMP/mygo"
       - name: Build
         env:
-          MYGO_ANDROID_KEYSTORE_PASSWORD: mydouyin
+          MYGO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
           echo "SDK $ANDROID_HOME NDK $ANDROID_NDK_HOME"
+          : "${MYGO_ANDROID_KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD is required}"
           go tool mygo build -platform android
       - name: Collect
         run: |
@@ -97,6 +111,14 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+      - name: Restore Android signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          : "${ANDROID_KEYSTORE_BASE64:?ANDROID_KEYSTORE_BASE64 is required}"
+          umask 077
+          mkdir -p mobile
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > mobile/android-release.p12
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -106,9 +128,14 @@ jobs:
           distribution: temurin
           java-version: "21"
       - name: Build
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
-          printf 'storeFile=../../mobile/android-release.p12\nstorePassword=mydouyin\nkeyAlias=mydouyin\nkeyPassword=mydouyin\n' > tv/android/keystore.properties
+          : "${ANDROID_KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD is required}"
+          umask 077
+          printf 'storeFile=../../mobile/android-release.p12\nstorePassword=%s\nkeyAlias=mydouyin\nkeyPassword=%s\n' \
+            "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEYSTORE_PASSWORD" > tv/android/keystore.properties
           ./scripts/build-android-tv.sh release
       - name: Collect
         run: |
@@ -122,7 +149,7 @@ jobs:
 
   publish:
     needs: [ios, android, android-tv]
-    if: always() && (needs.ios.result == 'success' || needs.android.result == 'success')
+    if: always() && (github.event_name == 'push' || inputs.publish) && (needs.ios.result == 'success' || needs.android.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

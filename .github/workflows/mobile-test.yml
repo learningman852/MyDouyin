@@ -113,6 +113,14 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: Restore Android signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          : "${ANDROID_KEYSTORE_BASE64:?ANDROID_KEYSTORE_BASE64 is required}"
+          umask 077
+          mkdir -p mobile
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > mobile/android-release.p12
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -131,9 +139,10 @@ jobs:
           go mod edit -replace "github.com/egoist/mygo=$RUNNER_TEMP/mygo"
       - name: Build for x86_64
         env:
-          MYGO_ANDROID_KEYSTORE_PASSWORD: mydouyin
+          MYGO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          : "${MYGO_ANDROID_KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD is required}"
           go tool mygo build -platform android/amd64
           ls -la build.noindex/android/
       - name: Enable KVM
