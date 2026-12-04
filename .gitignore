@@ -5,3 +5,6 @@ build.noindex/
 .wrangler/
 .DS_Store
 /douyin
+/mobile/*.p12
+*.jks
+/tv/android/keystore.properties
