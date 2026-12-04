@@ -6,8 +6,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"math"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -206,10 +209,16 @@ func newHGPlayerTestEnv(t *testing.T, svc *playerStubHGService, dur time.Duratio
 			return players{vp: fp}, nil
 		},
 	})
+	t.Cleanup(func() {
+		if a.hg != nil && a.hg.hist != nil {
+			_ = a.hg.hist.Flush()
+		}
+	})
 	return a, newTester(a), &opened, &mu
 }
 
 func TestHGPlayerEncryptedStreamDecryptKeyAndStart(t *testing.T) {
+	t.Parallel()
 	const keyHex = "00112233445566778899aabbccddeeff"
 	wantKey, err := hex.DecodeString(keyHex)
 	if err != nil {
@@ -267,6 +276,7 @@ func TestHGPlayerEncryptedStreamDecryptKeyAndStart(t *testing.T) {
 }
 
 func TestHGPlayerDrawerSwitchCheckpointsAndClosesOutgoing(t *testing.T) {
+	t.Parallel()
 	svc := &playerStubHGService{
 		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
 			return hg.Playback{
@@ -334,6 +344,7 @@ func TestHGPlayerDrawerSwitchCheckpointsAndClosesOutgoing(t *testing.T) {
 }
 
 func TestHGPlayerPrefetchAt75PercentAndCacheReuse(t *testing.T) {
+	t.Parallel()
 	svc := &playerStubHGService{
 		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
 			return hg.Playback{
@@ -405,6 +416,7 @@ func TestHGPlayerPrefetchAt75PercentAndCacheReuse(t *testing.T) {
 }
 
 func TestHGDetailPreResolvesTargetEpisodeAndCachesDetail(t *testing.T) {
+	t.Parallel()
 	svc := &playerStubHGService{
 		stubHGService: stubHGService{
 			getSeriesFn: func(_ context.Context, id string) (hg.Series, error) {
@@ -466,6 +478,7 @@ func TestHGDetailPreResolvesTargetEpisodeAndCachesDetail(t *testing.T) {
 }
 
 func TestHGPlayerEOFAutoNextAndFinalEpisodeToast(t *testing.T) {
+	t.Parallel()
 	svc := &playerStubHGService{
 		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
 			return hg.Playback{
@@ -537,6 +550,7 @@ func TestHGPlayerEOFAutoNextAndFinalEpisodeToast(t *testing.T) {
 }
 
 func TestHGPlayerExpiredPrefetchAndFailedOpenReResolves(t *testing.T) {
+	t.Parallel()
 	var rmu sync.Mutex
 	ep1Attempt := 0
 	svc := &playerStubHGService{
@@ -624,6 +638,7 @@ func TestHGPlayerExpiredPrefetchAndFailedOpenReResolves(t *testing.T) {
 }
 
 func TestHGPlayerModeSwitchSuspendsReleasesAndResumes(t *testing.T) {
+	t.Parallel()
 	svc := &playerStubHGService{
 		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
 			return hg.Playback{
@@ -691,41 +706,95 @@ func TestHGPlayerModeSwitchSuspendsReleasesAndResumes(t *testing.T) {
 	}
 }
 
-func TestHGPlayerDashDualTrackUnsupportedNotice(t *testing.T) {
+func TestHGPlayerDashDualTrackBridgesToMediaDASH(t *testing.T) {
+	t.Parallel()
+	const keyHex = "00112233445566778899aabbccddeeff"
 	svc := &playerStubHGService{
 		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
 			return hg.Playback{
-				EpisodeID: epID,
-				AudioURL:  "https://cdn.example/audio.m4a",
-				Duration:  3600 * time.Second,
-				Streams:   []hg.Stream{{Definition: "1080p", URL: "https://cdn.example/video.m4s", Dash: true}},
+				EpisodeID:       epID,
+				AudioURL:        "https://cdn.example/audio.m4a",
+				AudioBackupURL:  "https://cdn2.example/audio.m4a",
+				AudioInitRange:  "0-1022",
+				AudioIndexRange: "1023-2048",
+				Duration:        3600 * time.Second,
+				Protected:       true,
+				KeyHex:          keyHex,
+				Streams: []hg.Stream{
+					{Definition: "720p", Codec: "bytevc2", URL: "https://cdn.example/v720.m4s", Height: 720, Dash: true},
+					{Definition: "1080p", Codec: "bytevc1", URL: "https://cdn.example/v1080.m4s", BackupURL: "https://cdn2.example/v1080.m4s", Height: 1080, Width: 1920, Bitrate: 1200000, Dash: true, InitRange: "0-1518", IndexRange: "1519-4096"},
+				},
 			}, nil
 		},
 	}
 
-	a, tt, opened, mu := newHGPlayerTestEnv(t, svc, 3600*time.Second)
+	a, tt, _, _ := newHGPlayerTestEnv(t, svc, 3600*time.Second)
+	var (
+		gotMu   sync.Mutex
+		gotOpts []media.StreamOptions
+		gotURLs []string
+	)
+	origOpen := a.openHGStream
+	a.openHGStream = func(ctx context.Context, rawURL string, opts media.StreamOptions, native bool) (players, error) {
+		gotMu.Lock()
+		gotURLs = append(gotURLs, rawURL)
+		gotOpts = append(gotOpts, opts)
+		gotMu.Unlock()
+		return origOpen(ctx, rawURL, opts, native)
+	}
+
 	a.switchMode(modeHongguo)
 	tt.Frame()
 
 	a.hgOpenPlayer(hg.Series{ID: "mov-1", Title: "双轨电影"}, []hg.Episode{{ID: "ep-m1", Index: 1}}, 0)
 	tt.Frame()
 
-	waitUntil(t, a, tt, "dash unsupported surfaced", func() bool {
-		return a.hg.player != nil && !a.hg.player.loading && a.hg.player.dashUnsupported
+	waitUntil(t, a, tt, "dash playback opened", func() bool {
+		return a.hg.player != nil && !a.hg.player.loading && a.hg.player.pl.vp != nil
 	})
 
-	mu.Lock()
-	nOpened := len(*opened)
-	mu.Unlock()
-	if nOpened != 0 {
-		t.Fatalf("expected openHGStream NOT called for DASH dual-track stream, got %d calls", nOpened)
+	gotMu.Lock()
+	defer gotMu.Unlock()
+	if len(gotOpts) != 1 {
+		t.Fatalf("expected 1 openHGStream call for DASH movie, got %d", len(gotOpts))
 	}
-	if !tt.HasText(hgDashUnsupportedMsg) {
-		t.Fatalf("missing DASH unsupported notice in UI: %q", tt.Texts())
+	if gotURLs[0] != "https://cdn.example/v1080.m4s" {
+		t.Fatalf("expected 1080p bytevc1 stream selected (skipping 720p bytevc2), got %q", gotURLs[0])
+	}
+	opts := gotOpts[0]
+	if opts.DASH == nil {
+		t.Fatalf("expected opts.DASH set for dual-track DASH playback")
+	}
+	if len(opts.DecryptKey) != 0 {
+		t.Fatalf("expected top-level opts.DecryptKey empty when DASH tracks carry key, got %d bytes", len(opts.DecryptKey))
+	}
+	if len(opts.DASH.Video.URLs) != 2 || opts.DASH.Video.URLs[1] != "https://cdn2.example/v1080.m4s" {
+		t.Fatalf("unexpected DASH video URLs: %#v", opts.DASH.Video.URLs)
+	}
+	if opts.DASH.Video.InitRange != "0-1518" || opts.DASH.Video.IndexRange != "1519-4096" {
+		t.Fatalf("unexpected DASH video ranges: %q / %q", opts.DASH.Video.InitRange, opts.DASH.Video.IndexRange)
+	}
+	if len(opts.DASH.Video.DecryptKey) != 16 {
+		t.Fatalf("expected 16-byte video DecryptKey, got %d", len(opts.DASH.Video.DecryptKey))
+	}
+	if opts.DASH.Audio == nil || len(opts.DASH.Audio.URLs) != 2 || opts.DASH.Audio.URLs[0] != "https://cdn.example/audio.m4a" {
+		t.Fatalf("unexpected DASH audio track: %#v", opts.DASH.Audio)
+	}
+	if len(opts.DASH.Audio.DecryptKey) != 16 {
+		t.Fatalf("expected 16-byte audio DecryptKey, got %d", len(opts.DASH.Audio.DecryptKey))
+	}
+	if opts.DASH.Duration != 3600*time.Second {
+		t.Fatalf("unexpected DASH duration: %v", opts.DASH.Duration)
+	}
+	// Quality menu must also hide the bytevc2-only 720p option.
+	qOpts := a.hg.player.qualityOptions()
+	if !slices.Equal(qOpts, []string{"智能", "1080p"}) {
+		t.Fatalf("qualityOptions = %v, want [智能 1080p]", qOpts)
 	}
 }
 
 func TestHGPlayerDanmakuRenderAndToggle(t *testing.T) {
+	t.Parallel()
 	svc := &playerStubHGService{
 		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
 			return hg.Playback{
@@ -782,6 +851,7 @@ func TestHGPlayerDanmakuRenderAndToggle(t *testing.T) {
 }
 
 func TestHGPlayerVolumeSpeedTheaterAndEscape(t *testing.T) {
+	t.Parallel()
 	svc := &playerStubHGService{
 		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
 			return hg.Playback{
@@ -797,7 +867,10 @@ func TestHGPlayerVolumeSpeedTheaterAndEscape(t *testing.T) {
 	a.switchMode(modeHongguo)
 	tt.Frame()
 
-	a.hgOpenPlayer(hg.Series{ID: "ser-ctl", Title: "控制测试"}, []hg.Episode{{ID: "ep-1", Index: 1, Duration: 90 * time.Second}}, 0)
+	a.hgOpenPlayer(hg.Series{ID: "ser-ctl", Title: "控制测试"}, []hg.Episode{
+		{ID: "ep-1", Index: 1, Duration: 90 * time.Second},
+		{ID: "ep-2", Index: 2, Duration: 90 * time.Second},
+	}, 0)
 	tt.Frame()
 	waitUntil(t, a, tt, "player ready", func() bool {
 		return a.hg.player != nil && a.hg.player.pl.vp != nil
@@ -815,6 +888,46 @@ func TestHGPlayerVolumeSpeedTheaterAndEscape(t *testing.T) {
 	if gotVol != 0.35 || gotMuted || gotSpeed != 1.5 {
 		t.Fatalf("volume/speed did not propagate: vol=%v muted=%v speed=%v", gotVol, gotMuted, gotSpeed)
 	}
+
+	volumeButton, ok := tt.Find("音量")
+	if !ok {
+		t.Fatal("missing Hongguo volume button")
+	}
+	x, y := volumeButton.X+volumeButton.W/2, volumeButton.Y+volumeButton.H/2
+	tt.Move(x, y)
+	tt.Advance(250 * time.Millisecond)
+	for _, step := range []struct {
+		dx, dy  float32
+		precise bool
+		want    float64
+		label   string
+	}{
+		{0, 40, false, 0.25, "25%"},
+		{0, -40, false, 0.35, "35%"},
+		{40, 0, false, 0.35, "35%"},
+		{0, -8, true, 0.37, "37%"},
+	} {
+		if step.precise {
+			tt.Scroll(x, y, step.dx, step.dy)
+		} else {
+			tt.Wheel(x, y, step.dx, step.dy)
+		}
+		if a.hg.player.epIdx != 0 {
+			t.Fatalf("wheel over the volume button switched to episode index %d", a.hg.player.epIdx)
+		}
+		vp.mu.Lock()
+		gotVol, gotMuted = vp.volume, vp.muted
+		vp.mu.Unlock()
+		if math.Abs(gotVol-step.want) > 1e-9 || gotMuted || !tt.HasText(step.label) {
+			t.Fatalf("wheel (%v, %v): player volume=%v muted=%v, want %v and %s on screen", step.dx, step.dy, gotVol, gotMuted, step.want, step.label)
+		}
+	}
+	tt.ClickAt(x, y)
+	tt.Advance(250 * time.Millisecond)
+	if !tt.HasText("音量大小") {
+		t.Fatal("clicking the volume button did not open the slider")
+	}
+	tt.ClickAt(x, y)
 
 	a.setVolume(0.35, true)
 	vp.mu.Lock()
@@ -855,6 +968,7 @@ func TestHGPlayerVolumeSpeedTheaterAndEscape(t *testing.T) {
 }
 
 func TestHGTrackOneClickResumeFetchesEpisodesAndPlays(t *testing.T) {
+	t.Parallel()
 	svc := &playerStubHGService{
 		stubHGService: stubHGService{
 			episodesFn: func(_ context.Context, seriesID string) ([]hg.Episode, error) {
@@ -903,6 +1017,7 @@ func TestHGTrackOneClickResumeFetchesEpisodesAndPlays(t *testing.T) {
 }
 
 func TestHGPlayerDanmakuDrawerTabAndClickToSeek(t *testing.T) {
+	t.Parallel()
 	svc := &playerStubHGService{
 		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
 			return hg.Playback{
@@ -964,6 +1079,7 @@ func TestHGPlayerDanmakuDrawerTabAndClickToSeek(t *testing.T) {
 }
 
 func TestHGPlayerRendersDouyinAndHongguoEmojiAliases(t *testing.T) {
+	t.Parallel()
 	svc := &playerStubHGService{
 		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
 			return hg.Playback{
@@ -1017,6 +1133,7 @@ func TestHGPlayerRendersDouyinAndHongguoEmojiAliases(t *testing.T) {
 }
 
 func TestHGPlayerCommentsDrawerAndReplyThreads(t *testing.T) {
+	t.Parallel()
 	svc := &playerStubHGService{
 		stubHGService: stubHGService{
 			epCommentsFn: func(_ context.Context, seriesID, epID, cursor string) (hg.CommentPage, error) {
@@ -1162,6 +1279,7 @@ func TestHGPlayerCommentsDrawerAndReplyThreads(t *testing.T) {
 }
 
 func TestHGPlayerListEpisodesErrorDoesNotLoopLoading(t *testing.T) {
+	t.Parallel()
 	var epCalls atomic.Int32
 	svc := &playerStubHGService{
 		stubHGService: stubHGService{
@@ -1200,6 +1318,7 @@ func TestHGPlayerListEpisodesErrorDoesNotLoopLoading(t *testing.T) {
 }
 
 func TestHGPlayerUpcomingSeasonKeepsPlaybackAndEmptySeriesShowsNotice(t *testing.T) {
+	t.Parallel()
 	var epCalls atomic.Int32
 	svc := &playerStubHGService{
 		stubHGService: stubHGService{
@@ -1286,6 +1405,7 @@ func TestHGPlayerUpcomingSeasonKeepsPlaybackAndEmptySeriesShowsNotice(t *testing
 }
 
 func TestLiveHongguoCENCPlayback(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("HG_LIVE_PLAYBACK") == "" {
 		t.Skip("set HG_LIVE_PLAYBACK=1 to run live Hongguo CENC playback test")
 	}
@@ -1325,5 +1445,479 @@ func TestLiveHongguoCENCPlayback(t *testing.T) {
 	t.Logf("AVFoundation WaitReady: %dx%d", w, h)
 	if w <= 0 || h <= 0 {
 		t.Fatalf("invalid frame size %dx%d", w, h)
+	}
+}
+
+func TestHGPlayerForwardsServiceMediaClientToStreamOptions(t *testing.T) {
+	t.Parallel()
+	wantClient := &http.Client{}
+	svc := &playerStubHGService{
+		stubHGService: stubHGService{mediaClient: wantClient},
+		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
+			return hg.Playback{
+				EpisodeID: epID,
+				Duration:  60 * time.Second,
+				ExpiresAt: time.Now().Add(10 * time.Minute),
+				Streams: []hg.Stream{
+					{Definition: "1080p", Codec: "bytevc1", URL: "https://cdn.example/ep1.mp4", Height: 1080},
+				},
+			}, nil
+		},
+	}
+
+	a, tt, opened, mu := newHGPlayerTestEnv(t, svc, 60*time.Second)
+	a.switchMode(modeHongguo)
+	tt.Frame()
+
+	series := hg.Series{ID: "ser-direct", Title: "直连测试", EpisodeCount: 1}
+	eps := []hg.Episode{{ID: "ep-1", Index: 1, Duration: 60 * time.Second}}
+	a.hgOpenPlayer(series, eps, 0)
+	tt.Frame()
+
+	waitUntil(t, a, tt, "episode opened", func() bool {
+		return a.hg.player != nil && a.hg.player.pl.vp != nil && !a.hg.player.loading
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(*opened) == 0 {
+		t.Fatal("expected stream open call")
+	}
+	if (*opened)[0].opts.Client != wantClient {
+		t.Fatalf("StreamOptions.Client = %p, want service MediaClient %p", (*opened)[0].opts.Client, wantClient)
+	}
+}
+
+func TestHGInvalidMediaTypeTriesNextRendition(t *testing.T) {
+	t.Parallel()
+	for _, audio := range []string{"", "https://cdn.example/audio.mp4"} {
+		t.Run(onOff(audio == "", "MP4", "DASH"), func(t *testing.T) {
+			var resolves atomic.Int32
+			svc := &playerStubHGService{resolveFn: func(_ context.Context, id string) (hg.Playback, error) {
+				resolves.Add(1)
+				return hg.Playback{EpisodeID: id, AudioURL: audio, ExpiresAt: time.Now().Add(time.Hour), Streams: []hg.Stream{
+					{Definition: "1080p", Height: 1920, Codec: "bytevc1", URL: "https://cdn.example/1080", BackupURL: "https://mirror.example/1080"},
+					{Definition: "540p", Height: 960, Codec: "bytevc1", URL: "https://cdn.example/540"},
+				}}, nil
+			}}
+			a, tt, opened, mu := newHGPlayerTestEnv(t, svc, time.Minute)
+			open := a.openHGStream
+			a.openHGStream = func(ctx context.Context, u string, opts media.StreamOptions, native bool) (players, error) {
+				if opts.SourceReader {
+					return players{}, errors.New("Source Reader also rejected the format")
+				}
+				return open(ctx, u, opts, native)
+			}
+			a.switchMode(modeHongguo)
+			a.hgOpenPlayer(hg.Series{ID: "s", Title: "测试剧"}, []hg.Episode{{ID: "ep", Index: 1}}, 0)
+			waitUntil(t, a, tt, "first rendition", func() bool { return a.hg.player.pl.vp != nil })
+			first := a.hg.player.pl.vp.(*fakeHGVideoPlayer)
+			failure := errors.New("video: Media Foundation could not play the video (error 4, 0xc00d36b4)")
+			first.setErr(failure)
+			tt.Frame()
+			waitUntil(t, a, tt, "lower rendition after decoder rejected first", func() bool { return a.hg.player.pl.vp != nil && a.hg.player.pl.vp != first })
+			mu.Lock()
+			if len(*opened) != 2 || (*opened)[1].url != "https://cdn.example/540" {
+				t.Fatalf("expected a different rendition after format failure, got %v", *opened)
+			}
+			mu.Unlock()
+			a.hg.player.pl.vp.(*fakeHGVideoPlayer).setErr(failure)
+			tt.Frame()
+			waitUntil(t, a, tt, "HEVC guidance after exhausting renditions", func() bool { return !a.hg.player.loading && tt.HasText("HEVC") })
+			if resolves.Load() != 1 || !tt.HasText("HEVC") || len(a.hg.player.pb.Streams) != 2 {
+				t.Fatalf("exhausted renditions: resolves %d, menu %d, UI %v", resolves.Load(), len(a.hg.player.pb.Streams), tt.Texts())
+			}
+		})
+	}
+}
+
+func TestHGPlayerFallsBackToSourceReaderOnWindows(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "windows" {
+		t.Skip("Source Reader is a Windows playback path")
+	}
+	for _, tc := range []struct {
+		name, code string
+		late       bool
+	}{
+		{"during open", "0xc00d5212", false},
+		{"while resuming saved progress", "0xc00d36b4", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const source = "https://cdn.example/hevc.mp4"
+			svc := &playerStubHGService{resolveFn: func(_ context.Context, id string) (hg.Playback, error) {
+				return hg.Playback{EpisodeID: id, Duration: time.Minute, Streams: []hg.Stream{{
+					Definition: "1080p", Codec: "bytevc1", URL: source,
+				}}}, nil
+			}}
+			a, tt, opened, mu := newHGPlayerTestEnv(t, svc, time.Minute)
+			failure := errors.New("video: Media Foundation could not play the video (error 4, " + tc.code + ")")
+			open := a.openHGStream
+			a.openHGStream = func(ctx context.Context, u string, opts media.StreamOptions, native bool) (players, error) {
+				pl, err := open(ctx, u, opts, native)
+				if !tc.late && !opts.SourceReader {
+					pl.close()
+					return players{}, failure
+				}
+				return pl, err
+			}
+			a.switchMode(modeHongguo)
+			a.hgOpenPlayer(hg.Series{ID: "s", Title: "测试剧"}, []hg.Episode{{ID: "ep", Index: 1}}, 0)
+			var wantPos time.Duration
+			if tc.late {
+				waitUntil(t, a, tt, "Media Engine opened", func() bool { return a.hg.player.pl.vp != nil })
+				first := a.hg.player.pl.vp.(*fakeHGVideoPlayer)
+				wantPos = 25 * time.Second
+				a.hg.player.seekMedia(wantPos)
+				first.mu.Lock()
+				first.pos, first.seeking = 0, true
+				first.mu.Unlock()
+				first.setErr(failure)
+				tt.Frame()
+			}
+			waitUntil(t, a, tt, "episode playing with Source Reader", func() bool {
+				p, ok := a.hg.player.pl.vp.(*fakeHGVideoPlayer)
+				return ok && p.opts.SourceReader && p.Playing()
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			if len(*opened) != 2 || (*opened)[0].url != source || (*opened)[1].url != source {
+				t.Fatalf("expected one retry on the same stream: %v", *opened)
+			}
+			if pos := (*opened)[1].player.Position(); pos != wantPos {
+				t.Fatalf("fallback position = %v, want %v", pos, wantPos)
+			}
+			if calls := svc.resolveCount("ep"); calls != 1 {
+				t.Fatalf("ResolvePlayback called %d times, want 1", calls)
+			}
+		})
+	}
+}
+
+func TestHGPlayerAutoRecoversOnceOnPlaybackNetworkErrorAndStopsOnCodecError(t *testing.T) {
+	t.Parallel()
+	var resolves atomic.Int32
+	svc := &playerStubHGService{
+		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
+			n := resolves.Add(1)
+			url := "https://cdn.example/ep1-first.mp4"
+			if n > 1 {
+				url = "https://cdn.example/ep1-fresh.mp4"
+			}
+			return hg.Playback{
+				EpisodeID: epID,
+				Duration:  90 * time.Second,
+				ExpiresAt: time.Now().Add(10 * time.Minute),
+				Streams: []hg.Stream{
+					{Definition: "1080p", Codec: "bytevc1", URL: url, Height: 1080},
+				},
+			}, nil
+		},
+	}
+
+	a, tt, opened, mu := newHGPlayerTestEnv(t, svc, 90*time.Second)
+	open := a.openHGStream
+	a.openHGStream = func(ctx context.Context, u string, opts media.StreamOptions, native bool) (players, error) {
+		if opts.SourceReader {
+			return players{}, errors.New("Source Reader also rejected the format")
+		}
+		return open(ctx, u, opts, native)
+	}
+	a.switchMode(modeHongguo)
+	tt.Frame()
+
+	series := hg.Series{ID: "ser-recover", Title: "自动恢复测试", EpisodeCount: 1}
+	eps := []hg.Episode{{ID: "ep-1", Index: 1, Duration: 90 * time.Second}}
+	a.hgOpenPlayer(series, eps, 0)
+	tt.Frame()
+
+	waitUntil(t, a, tt, "initial playback ready", func() bool {
+		return a.hg.player != nil && a.hg.player.pl.vp != nil && !a.hg.player.loading
+	})
+
+	mu.Lock()
+	vp1 := (*opened)[0].player
+	mu.Unlock()
+	vp1.setPos(25 * time.Second)
+	tt.Frame()
+
+	// Simulate async Media Foundation network failure during playback.
+	vp1.setErr(errors.New("video: Media Foundation could not play the video (error 2, 0xc00d0001)"))
+	tt.Frame()
+
+	waitUntil(t, a, tt, "fresh resolve recovery completed", func() bool {
+		mu.Lock()
+		n := len(*opened)
+		mu.Unlock()
+		return n >= 2 && a.hg.player.pl.vp != nil && !a.hg.player.loading
+	})
+
+	mu.Lock()
+	second := (*opened)[1]
+	mu.Unlock()
+	if second.url != "https://cdn.example/ep1-fresh.mp4" {
+		t.Fatalf("recovery opened %q, want fresh URL", second.url)
+	}
+	if resolves.Load() != 2 {
+		t.Fatalf("resolve calls = %d, want 2", resolves.Load())
+	}
+
+	// A second network error on the same episode must NOT loop; it surfaces the error banner.
+	second.player.setErr(errors.New("video: Media Foundation could not play the video (error 2, 0xc00d0001)"))
+	tt.Frame()
+	tt.Frame()
+	if resolves.Load() != 2 {
+		t.Fatalf("unexpected retry loop: resolve calls = %d, want 2", resolves.Load())
+	}
+	if !tt.HasText("HEVC") {
+		t.Fatalf("expected error banner mentioning HEVC/network guidance, got texts=%q", tt.Texts())
+	}
+
+	// Show codec guidance after the compatibility decoder also fails.
+	a.hgRetryPlayback()
+	tt.Frame()
+	waitUntil(t, a, tt, "manual retry ready", func() bool {
+		mu.Lock()
+		n := len(*opened)
+		mu.Unlock()
+		return n >= 3 && a.hg.player.pl.vp != nil && !a.hg.player.loading
+	})
+	beforeCodec := resolves.Load()
+	mu.Lock()
+	vp3 := (*opened)[2].player
+	mu.Unlock()
+	vp3.setErr(errors.New("video: Media Foundation could not play the video (error 4, 0xc00d5212)"))
+	tt.Frame()
+	waitUntil(t, a, tt, "HEVC extension guidance", func() bool { return !a.hg.player.loading && tt.HasText("HEVC 视频扩展") })
+	if resolves.Load() != beforeCodec {
+		t.Fatalf("codec error should not trigger auto-retry: resolves %d -> %d", beforeCodec, resolves.Load())
+	}
+	if !tt.HasText("HEVC 视频扩展") {
+		t.Fatalf("expected HEVC extension guidance banner, got texts=%q", tt.Texts())
+	}
+
+	// 一键安装 installs the free extension, then replays the episode on its own.
+	a.installHEVCExt = func(_ context.Context, _ bool, progress func(int)) (bool, error) {
+		progress(60)
+		return false, nil
+	}
+	if err := tt.Click("一键安装"); err != nil {
+		t.Fatalf("no 一键安装 on the codec banner: %v (texts=%q)", err, tt.Texts())
+	}
+	waitUntil(t, a, tt, "replay after the install", func() bool {
+		mu.Lock()
+		n := len(*opened)
+		mu.Unlock()
+		return n >= 4 && a.hg.player.pl.vp != nil && !a.hg.player.loading
+	})
+	if a.hevc.state != hevcFixInstalled {
+		t.Fatalf("hevc state = %v, want installed", a.hevc.state)
+	}
+
+	// Installed and still refused (#52): the banner keeps the HRESULT.
+	mu.Lock()
+	vp4 := (*opened)[3].player
+	mu.Unlock()
+	vp4.setErr(errors.New("video: Media Foundation could not play the video (error 4, 0xc00d36b4)"))
+	tt.Frame()
+	waitUntil(t, a, tt, "installed extension diagnostic", func() bool { return !a.hg.player.loading && tt.HasText("错误码 0xc00d36b4") })
+	if !tt.HasText("错误码 0xc00d36b4") || !tt.HasText("诊断信息") {
+		t.Fatalf("installed banner lacks the error code: %q", tt.Texts())
+	}
+
+	// An extension Windows refuses as unlicensed (#84): 一键修复 replaces it.
+	if runtime.GOOS == "windows" {
+		if !tt.HasText("诊断信息") {
+			t.Fatal("diagnostics missing after both decoders failed")
+		}
+		a.hgRetryPlayback()
+		waitUntil(t, a, tt, "manual retry before licensing failure", func() bool { return a.hg.player.pl.vp != nil && !a.hg.player.loading })
+		vp4 = a.hg.player.pl.vp.(*fakeHGVideoPlayer)
+	}
+	vp4.setErr(errors.New("video: Media Foundation could not play the video (error 4, 0xc00db3b3)"))
+	tt.Frame()
+	tt.Frame()
+	replaced := false
+	a.installHEVCExt = func(_ context.Context, replace bool, _ func(int)) (bool, error) {
+		replaced = replace
+		return false, nil
+	}
+	if err := tt.Click("一键修复"); err != nil {
+		t.Fatalf("no 一键修复 on the unlicensed banner: %v (texts=%q)", err, tt.Texts())
+	}
+	waitUntil(t, a, tt, "replay after the replace", func() bool {
+		mu.Lock()
+		n := len(*opened)
+		mu.Unlock()
+		return n >= 5 && a.hg.player.pl.vp != nil && !a.hg.player.loading
+	})
+	if !replaced {
+		t.Fatal("一键修复 installed without replacing the refused extension")
+	}
+}
+
+// In 网页全屏 a vertical drama's window can be as narrow as the video (#12):
+// the bar keeps the episode buttons and 选集, gives up the rest, and stays
+// inside the window; the episodes, opened, float over the video.
+func TestHGPlayerNarrowTheaterBar(t *testing.T) {
+	t.Parallel()
+	svc := &playerStubHGService{
+		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
+			return hg.Playback{EpisodeID: epID, Duration: 90 * time.Second, ExpiresAt: time.Now().Add(10 * time.Minute),
+				Streams: []hg.Stream{{Definition: "1080p", Codec: "h264", URL: "https://cdn.example/" + epID + ".mp4", Height: 1080}}}, nil
+		},
+	}
+	a, tt, _, _ := newHGPlayerTestEnv(t, svc, 90*time.Second)
+	a.switchMode(modeHongguo)
+	tt.Frame()
+	a.hgOpenPlayer(hg.Series{ID: "ser-narrow", Title: "竖屏短剧"}, []hg.Episode{{ID: "ep-1", Index: 1, Duration: 90 * time.Second}, {ID: "ep-2", Index: 2, Duration: 90 * time.Second}}, 0)
+	tt.Frame()
+	waitUntil(t, a, tt, "player ready", func() bool { return a.hg.player != nil && a.hg.player.pl.vp != nil && !a.hg.player.loading })
+	a.hg.player.drawerOpen, a.hg.player.paused, a.theater = false, true, true
+
+	const w = 430 // 9:16 at 760 high
+	tt.SetSize(w, 760)
+	tt.Frame()
+	tt.Frame()
+	if _, ok := tt.Access("去黑边：窗口贴合视频比例"); ok {
+		t.Fatal("去黑边 shows though the window already fits the 9:16 picture")
+	}
+	for _, name := range []string{"下一集", "选集", "全屏"} {
+		ai, ok := tt.Access(name)
+		if !ok {
+			t.Fatalf("%s gone from a %d px bar", name, w)
+		}
+		if ai.Bounds.X+ai.Bounds.W > w {
+			t.Fatalf("%s at %+v, past the window's %d px", name, ai.Bounds, w)
+		}
+	}
+	if _, ok := tt.Access("清屏"); ok {
+		t.Fatalf("清屏 kept on a %d px bar", w)
+	}
+
+	// 选集 open floats over the video, which keeps the window's width.
+	a.hg.player.drawerOpen = true
+	tt.Frame()
+	tt.Frame()
+	if bar, ok := tt.Access("进度"); !ok || bar.Bounds.W < w-40 {
+		t.Fatalf("the episodes open squeeze the video to %+v in a %d px window", bar.Bounds, w)
+	}
+}
+
+func TestPlanFit(t *testing.T) {
+	t.Parallel()
+	const tall, taller, wide = 9.0 / 16, 9.0 / 20, 16.0 / 9
+	screen := [2]float32{1920, 1080}
+	for _, tc := range []struct {
+		name        string
+		win         [2]float32
+		r, side     float32
+		room        [2]float32
+		w, h        float32
+		closePanel  bool
+		gainAtLeast float32
+	}{
+		{"landscape loses the bars above", [2]float32{1280, 900}, wide, 0, screen, 1280, 720, false, 180},
+		{"9:16 narrower than the least grows taller", [2]float32{960, 620}, tall, 0, screen, 400, 711.11, false, 600},
+		{"the screen caps the growth", [2]float32{960, 620}, tall, 0, [2]float32{960, 620}, 400, 620, false, 500},
+		{"a panel that keeps the picture theaterVideoW stays", [2]float32{1280, 700}, tall, hgDrawerWidth, screen, 765.75, 700, false, 500},
+		{"a panel that would float closes", [2]float32{1280, 560}, tall, hgDrawerWidth, screen, 400, 711.11, true, 500},
+		{"9:20 closes the panel and grows", [2]float32{1280, 700}, taller, hgDrawerWidth, screen, 400, 888.89, true, 500},
+		{"a floating panel closes", [2]float32{600, 700}, tall, hgDrawerWidth, screen, 400, 711.11, true, 150},
+		{"too low for the least grows wider", [2]float32{400, 300}, 21.0 / 9, 0, screen, 466.67, 200, false, 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, gain := planFit(tc.win, tc.r, tc.side, tc.room)
+			if math.Abs(float64(p.w-tc.w)) > 0.01 || math.Abs(float64(p.h-tc.h)) > 0.01 || p.closePanel != tc.closePanel {
+				t.Fatalf("plan = %+v, want %.2f×%.2f close %v", p, tc.w, tc.h, tc.closePanel)
+			}
+			if gain < tc.gainAtLeast {
+				t.Fatalf("gain = %.2f, want at least %.0f", gain, tc.gainAtLeast)
+			}
+			if !p.closePanel && tc.side > 0 && !panelBeside(p.w, tc.side) {
+				t.Fatalf("the panel kept at %.2f px floats over the picture", p.w)
+			}
+		})
+	}
+	if w, h := (fitPlan{w: 400, h: 711.11}).pixels(1.25); w != 500 || h != 889 {
+		t.Fatalf("pixels at 1.25 = %d×%d, want 500×889", w, h)
+	}
+}
+
+// 去黑边 in 网页全屏, from the window sizes that broke it: the episodes never
+// end up over the picture, and once the window fits, the button goes and the
+// bar keeps its buttons inside the stage.
+func TestHGTheaterFitWindow(t *testing.T) {
+	t.Parallel()
+	svc := &playerStubHGService{
+		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
+			return hg.Playback{EpisodeID: epID, Duration: 90 * time.Second, ExpiresAt: time.Now().Add(10 * time.Minute),
+				Streams: []hg.Stream{{Definition: "1080p", Codec: "h264", URL: "https://cdn.example/" + epID + ".mp4", Height: 1080}}}, nil
+		},
+	}
+	const fitLabel = "去黑边：窗口贴合视频比例"
+	for _, tc := range []struct {
+		name      string
+		w, h      int
+		zoom      float32
+		drawer    bool
+		keepsOpen bool
+	}{
+		{"1280x700 with the episodes", 1280, 700, 1, true, true},
+		{"1280x560 with the episodes", 1280, 560, 1, true, false},
+		{"960x620 without", 960, 620, 1, false, false},
+		{"1280x1000 zoomed 2", 1280, 1000, 2, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, tt, _, _ := newHGPlayerTestEnv(t, svc, 90*time.Second)
+			a.switchMode(modeHongguo)
+			tt.Frame()
+			a.hgOpenPlayer(hg.Series{ID: "ser-fit", Title: "竖屏短剧"}, []hg.Episode{{ID: "ep-1", Index: 1, Duration: 90 * time.Second}, {ID: "ep-2", Index: 2, Duration: 90 * time.Second}}, 0)
+			tt.Frame()
+			waitUntil(t, a, tt, "player ready", func() bool { return a.hg.player != nil && a.hg.player.pl.vp != nil && !a.hg.player.loading })
+			hp := a.hg.player
+			hp.drawerOpen, hp.drawerInit, hp.paused, a.theater = tc.drawer, true, true, true
+			a.uiScale = tc.zoom // 界面大小, which the view zooms by
+			tt.SetSize(tc.w, tc.h)
+			tt.Frame()
+			tt.Frame()
+
+			if err := tt.Click(fitLabel); err != nil {
+				t.Fatalf("去黑边 missing: %v; texts=%q", err, tt.Texts())
+			}
+			tt.Frame()
+			if hp.drawerOpen != tc.keepsOpen {
+				t.Fatalf("after 去黑边 drawerOpen = %v, want %v", hp.drawerOpen, tc.keepsOpen)
+			}
+			// The window takes the plan: the tester has no window to resize.
+			view := [2]float32{float32(tc.w) / tc.zoom, float32(tc.h) / tc.zoom}
+			p, _ := planFit(view, 720.0/1280, onOff(tc.drawer, float32(hgDrawerWidth), 0), view)
+			tt.SetSize(p.pixels(tc.zoom))
+			tt.Frame()
+			tt.Frame()
+
+			stageW := p.w
+			if hp.drawerOpen {
+				if !panelBeside(p.w, hgDrawerWidth) {
+					t.Fatalf("the episodes float over the picture in a %.0f px window", p.w)
+				}
+				stageW -= hgDrawerWidth + 32
+			}
+			if _, ok := tt.Access(fitLabel); ok {
+				t.Fatalf("去黑边 still shows at %.0f×%.0f, where it does nothing", p.w, p.h)
+			}
+			for _, name := range []string{"上一集", "下一集", "选集", "网页全屏", "全屏"} {
+				if name == "网页全屏" {
+					name = "退出网页全屏"
+				}
+				ai, ok := tt.Access(name)
+				if !ok {
+					t.Fatalf("%s gone from a %.0f px stage; texts=%q", name, stageW, tt.Texts())
+				}
+				if ai.Bounds.X+ai.Bounds.W > stageW*tc.zoom+0.5 { // bounds are in pixels
+					t.Fatalf("%s at %+v, past the %.0f px stage", name, ai.Bounds, stageW)
+				}
+			}
+		})
 	}
 }

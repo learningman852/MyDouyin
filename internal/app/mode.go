@@ -9,7 +9,11 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"douyin/internal/bili"
 	"douyin/internal/hg"
+	"douyin/internal/rr"
+	"douyin/internal/tvbox"
+	"douyin/internal/yt"
 )
 
 // appMode selects which top-level product surface is active in the window.
@@ -21,6 +25,10 @@ const (
 	modeDouyin appMode = iota
 	modeHongguo
 	modeTikTok
+	modeBili
+	modeYouTube
+	modeRenren
+	modeTVBox
 )
 
 func (m appMode) String() string {
@@ -29,6 +37,14 @@ func (m appMode) String() string {
 		return "hongguo"
 	case modeTikTok:
 		return "tiktok"
+	case modeBili:
+		return "bilibili"
+	case modeYouTube:
+		return "youtube"
+	case modeRenren:
+		return "renren"
+	case modeTVBox:
+		return "tvbox"
 	}
 	return "douyin"
 }
@@ -39,8 +55,22 @@ func parseAppMode(s string) appMode {
 		return modeHongguo
 	case "tiktok":
 		return modeTikTok
+	case "bilibili", "bili":
+		return modeBili
+	case "youtube", "yt":
+		return modeYouTube
+	case "renren", "rrtv", "rrsp":
+		return modeRenren
+	case "tvbox", "tv", "mytv":
+		return modeTVBox
 	}
 	return modeDouyin
+}
+
+// isShortVideo reports whether the shared Douyin/TikTok short-video surface
+// owns the active window state.
+func (a *app) isShortVideo() bool {
+	return a.mode == modeDouyin || a.mode == modeTikTok
 }
 
 func (a *app) windowTitle() string {
@@ -49,6 +79,14 @@ func (a *app) windowTitle() string {
 		return "MyHongguo"
 	case modeTikTok:
 		return "MyTikTok"
+	case modeBili:
+		return "MyBili"
+	case modeYouTube:
+		return "MyYouTube"
+	case modeRenren:
+		return "MyRenren"
+	case modeTVBox:
+		return "MyTV"
 	}
 	return "MyDouyin"
 }
@@ -59,6 +97,14 @@ func (a *app) brandLogo() *ui.Bitmap {
 		return hongguoLogo
 	case modeTikTok:
 		return tiktokLogo
+	case modeBili:
+		return biliLogo
+	case modeYouTube:
+		return youtubeLogo
+	case modeRenren:
+		return renrenLogo
+	case modeTVBox:
+		return tvboxLogo
 	}
 	return logo
 }
@@ -81,8 +127,9 @@ func (a *app) hgConfig() hg.Config {
 	}
 }
 
-// ensureHG lazily creates the MyHongguo service and history store on first entry
-// into MyHongguo mode. Staying in MyDouyin mode never calls this.
+// ensureHG lazily creates the MyHongguo service and its stores on first entry
+// into MyHongguo mode, or for a timed check of reservations still to come
+// (hgReleaseTick). Staying in MyDouyin mode without them never calls this.
 func (a *app) ensureHG() *hgApp {
 	if a.hg != nil {
 		return a.hg
@@ -114,6 +161,18 @@ func (a *app) ensureHG() *hgApp {
 		hist, _ = hg.NewHistoryStore("")
 	}
 	h.hist = hist
+	resPath := ""
+	if dir := a.hgDir(); dir != "" {
+		resPath = filepath.Join(dir, hgReservationsFile)
+	}
+	res, rerr := hg.NewReservationStore(resPath)
+	if rerr != nil {
+		if h.err == "" {
+			h.err = rerr.Error()
+		}
+		res, _ = hg.NewReservationStore("")
+	}
+	h.res = res
 	for _, ch := range hgDiscoverChannels {
 		a.loadHGDiscoverCache(h, ch)
 	}
@@ -138,6 +197,9 @@ func (a *app) reconfigureHG() {
 		}
 		a.hg.cfg = cfg
 		a.hg.err = ""
+		if api := a.hg.auth.api; api != nil {
+			api.Reconfigure(cfg)
+		}
 		a.hg.initImages(a)
 		a.hgRetryIfErrored()
 		return
@@ -192,6 +254,7 @@ func (a *app) resetHGDevice() {
 // so returning to MyHongguo resumes at the saved position.
 func (a *app) hgSuspend() {
 	if a.hg != nil {
+		a.hgCloseAuthDialogs()
 		a.hg.closeStackPrefetch()
 		if a.hg.player != nil {
 			hp := a.hg.player
@@ -199,6 +262,7 @@ func (a *app) hgSuspend() {
 			hp.releasePlayer()
 			hp.closePrefetch()
 		}
+		a.hg.img.clear()
 	}
 	a.mainVideo.hide()
 	a.mainVideo.player = nil
@@ -207,12 +271,279 @@ func (a *app) hgSuspend() {
 // hgClose cleans up Hongguo resources on window close.
 func (a *app) hgClose() {
 	a.hgSuspend()
+	if a.hg != nil {
+		a.hg.discardStack()
+		if a.hg.hist != nil {
+			_ = a.hg.hist.Flush()
+		}
+	}
 	a.hg = nil
 }
 
-// switchMode transitions cleanly between MyDouyin, MyHongguo and MyTikTok,
-// releasing active media from the outgoing mode and lazily initializing the
-// target mode.
+func (a *app) biliDir() string {
+	if a.settingsFile == "" {
+		return ""
+	}
+	return filepath.Dir(a.settingsFile)
+}
+
+func (a *app) biliConfig() bili.Config {
+	return bili.Config{
+		ProfileDir: a.biliDir(),
+		Direct:     true,
+	}
+}
+
+// ensureBili lazily creates the MyBili state and pure-Go Bilibili client on
+// first entry into MyBili mode.
+func (a *app) ensureBili() *biliApp {
+	if a.bili != nil {
+		return a.bili
+	}
+	cfg := a.biliConfig()
+	b := newBiliApp(cfg)
+	newSvc := a.newBiliService
+	if newSvc == nil {
+		newSvc = func(c bili.Config) bili.Service {
+			return bili.New(c)
+		}
+	}
+	b.svc = newSvc(cfg)
+	b.initImages(a)
+	a.bili = b
+	return b
+}
+
+// biliSuspend releases active Bilibili media playback when leaving MyBili mode,
+// keeping the player page on the stack so returning resumes cleanly.
+func (a *app) biliSuspend() {
+	if a.bili != nil {
+		a.biliCloseLogin()
+		a.bili.accountOpen = false
+		if a.bili.player != nil {
+			bp := a.bili.player
+			if bp.pl.vp != nil && !bp.finished {
+				bp.resume = bp.currentPos()
+				a.biliReportProgress(bp, bp.resume, true)
+			}
+			bp.releasePlayer()
+		}
+		if a.bili.live != nil {
+			a.bili.live.closeAll()
+		}
+		a.bili.img.clear()
+	}
+	a.mainVideo.hide()
+	a.mainVideo.player = nil
+}
+
+// biliClose cleans up Bilibili resources on window close.
+func (a *app) biliClose() {
+	a.biliSuspend()
+	a.bili = nil
+}
+
+func (a *app) ytDir() string {
+	if a.settingsFile == "" {
+		return ""
+	}
+	return filepath.Dir(a.settingsFile)
+}
+
+func (a *app) ytConfig() yt.Config {
+	return yt.Config{
+		ProfileDir: a.ytDir(),
+		ProxyURL:   strings.TrimSpace(a.proxyURL),
+		AllowAV1:   ytSupportsAV1Hardware(),
+		PreferH264: !ytSupportsAV1Hardware(),
+		WebCookies: ytWebSignIn,
+	}
+}
+
+// ensureYT lazily creates the MyYouTube state and pure-Go YouTube client on
+// first entry into MyYouTube mode.
+func (a *app) ensureYT() *ytApp {
+	if a.yt != nil {
+		return a.yt
+	}
+	cfg := a.ytConfig()
+	y := newYTApp(cfg)
+	newSvc := a.newYTService
+	if newSvc == nil {
+		newSvc = func(c yt.Config) yt.Service {
+			return yt.New(c)
+		}
+	}
+	y.svc = newSvc(cfg)
+	a.ytWeb.a = a
+	a.ytWeb.seedSigning(y.svc)
+	y.initImages(a)
+	a.yt = y
+	return y
+}
+
+// ytSuspend releases active YouTube media playback when leaving MyYouTube mode,
+// keeping the player page on the stack so returning resumes cleanly.
+func (a *app) ytSuspend() {
+	if a.yt != nil {
+		a.yt.prefetch.close()
+		a.ytCloseLogin()
+		a.ytCloseVerify()
+		a.yt.accountOpen = false
+		a.ytCheckpoint()
+		if a.yt.player != nil {
+			yp := a.yt.player
+			if yp.pl.vp != nil && !yp.finished {
+				yp.resume = yp.at()
+			}
+			yp.releasePlayer()
+		}
+		a.yt.img.clear()
+	}
+	a.mainVideo.hide()
+	a.mainVideo.player = nil
+}
+
+// ytClose cleans up YouTube resources on window close.
+func (a *app) ytClose() {
+	a.ytSuspend()
+	a.yt = nil
+}
+
+func (a *app) rrDir() string {
+	if a.settingsFile == "" {
+		return ""
+	}
+	return filepath.Dir(a.settingsFile)
+}
+
+func (a *app) rrConfig() rr.Config {
+	return rr.Config{
+		ProfileDir:   a.rrDir(),
+		Direct:       true,
+		AllowHEVC:    false,
+		PreferAliCDN: true,
+	}
+}
+
+// ensureRR lazily creates the MyRenren state and pure-Go Renren Video client on
+// first entry into MyRenren mode.
+func (a *app) ensureRR() *rrApp {
+	if a.rr != nil {
+		return a.rr
+	}
+	cfg := a.rrConfig()
+	r := newRRApp(cfg)
+	newSvc := a.newRRService
+	if newSvc == nil {
+		newSvc = func(c rr.Config) rr.Service {
+			return rr.New(c)
+		}
+	}
+	r.svc = newSvc(cfg)
+	r.initImages(a)
+	a.rr = r
+	return r
+}
+
+// rrSuspend checkpoints active Renren Video episode progress and releases media
+// playback when leaving MyRenren mode, keeping the player page on the stack so
+// returning resumes cleanly.
+func (a *app) rrSuspend() {
+	if a.rr != nil {
+		a.rrCloseLogin()
+		a.rr.accountOpen = false
+		a.rrCheckpoint(true)
+		if a.rr.player != nil {
+			rp := a.rr.player
+			if rp.pl.vp != nil && !rp.finished {
+				rp.resume = rp.currentPos()
+			}
+			rp.releasePlayer()
+		}
+		a.rr.img.clear()
+	}
+	a.mainVideo.hide()
+	a.mainVideo.player = nil
+}
+
+// rrClose cleans up Renren Video resources on window close.
+func (a *app) rrClose() {
+	a.rrSuspend()
+	a.rr = nil
+}
+
+func (a *app) tvDir() string {
+	if a.settingsFile == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(a.settingsFile), "tvbox")
+}
+
+func (a *app) tvConfig() tvbox.Config {
+	return tvbox.Config{
+		ProfileDir: a.tvDir(),
+		ProxyURL:   strings.TrimSpace(a.proxyURL),
+	}
+}
+
+// ensureTV lazily creates the MyTV state, pure-Go TVBox client and local
+// subscription/history store on first entry into MyTV mode.
+func (a *app) ensureTV() *tvApp {
+	if a.tv != nil {
+		return a.tv
+	}
+	cfg := a.tvConfig()
+	newSvc := a.newTVService
+	if newSvc == nil {
+		newSvc = func(c tvbox.Config) tvbox.Service { return tvbox.New(c) }
+	}
+	t := newTVApp(cfg, newSvc(cfg), tvbox.NewStore(cfg.ProfileDir))
+	t.initImages(a)
+	a.tv = t
+	return t
+}
+
+// tvSuspend checkpoints VOD progress and releases media playback when leaving
+// MyTV mode, keeping the player page on the stack so returning resumes.
+func (a *app) tvSuspend() {
+	if a.tv != nil {
+		a.tv.subDialogOpen = false
+		a.tv.siteMenuOpen = false
+		a.tvCheckpoint(true)
+		if tp := a.tv.player; tp != nil {
+			if tp.pl.vp != nil && !tp.finished {
+				tp.resume = tp.currentPos()
+			}
+			tp.releasePlayer()
+		}
+		a.tv.img.clear()
+	}
+	a.mainVideo.hide()
+	a.mainVideo.player = nil
+}
+
+// tvClose cleans up MyTV resources on window close.
+func (a *app) tvClose() {
+	a.tvSuspend()
+	if a.tv != nil {
+		if a.tv.compUICancel != nil {
+			a.tv.compUICancel() // the dialog poller, which would outlive this MyTV
+		}
+		a.tv.releaseExtProxy()
+		if a.tv.store != nil {
+			_ = a.tv.store.Flush()
+		}
+		if cs := a.tv.companion(); cs != nil {
+			_ = cs.Close() // reaps the local Java T3 engine
+		}
+	}
+	a.tv = nil
+}
+
+// switchMode transitions cleanly between MyDouyin, MyHongguo, MyTikTok, MyBili,
+// MyYouTube, and MyRenren, releasing active media from the outgoing mode and
+// lazily initializing the target mode.
 func (a *app) switchMode(next appMode) {
 	a.brandMenuOpen = false
 	if next == a.mode {
@@ -235,12 +566,14 @@ func (a *app) switchMode(next appMode) {
 		a.setFullScreen(false)
 	}
 
-	if a.mode != modeHongguo {
+	switch {
+	case a.isShortVideo():
 		if len(a.pages) > 0 {
 			a.cur().paused = a.paused
 		}
 		a.setPip(false)
 		a.preload.close()
+		a.clipPreload.close()
 		a.closeLiveRoom()
 		if a.held != nil {
 			a.release(a.held)
@@ -250,16 +583,31 @@ func (a *app) switchMode(next appMode) {
 				a.release(s)
 			}
 		}
+		a.img.clear()
+		a.photos.clear()
 		a.mainVideo.hide()
 		a.mainVideo.player = nil
-	} else {
+	case a.mode == modeHongguo:
 		a.hgSuspend()
+	case a.mode == modeBili:
+		a.biliSuspend()
+	case a.mode == modeYouTube:
+		a.ytSuspend()
+	case a.mode == modeRenren:
+		a.rrSuspend()
+	case a.mode == modeTVBox:
+		a.tvSuspend()
 	}
+	a.clearDanmakuCanvases()
 
 	if (a.mode == modeTikTok) != (next == modeTikTok) {
 		a.swapVideoState(next == modeTikTok)
 	}
+	leftYouTube := a.mode == modeYouTube && next != modeYouTube
 	a.mode = next
+	if leftYouTube {
+		a.ytWeb.touch() // shorten idle timeout after leaving YouTube
+	}
 	if a.win != nil {
 		a.win.SetTitle(a.windowTitle())
 	}
@@ -267,6 +615,19 @@ func (a *app) switchMode(next appMode) {
 	case modeHongguo:
 		a.ensureHG()
 		a.hgEnsureActiveLoaded()
+	case modeBili:
+		a.ensureBili()
+		a.biliEnsureActiveLoaded()
+	case modeYouTube:
+		a.ensureYT()
+		a.ytEnsureActiveLoaded()
+		a.ytPrewarm()
+	case modeRenren:
+		a.ensureRR()
+		a.rrEnsureActiveLoaded()
+	case modeTVBox:
+		a.ensureTV()
+		a.tvEnsureActiveLoaded()
 	case modeTikTok:
 		if a.win != nil && (!a.signedIn || a.me.ID == "") {
 			a.startTikTokLogin()
@@ -274,7 +635,7 @@ func (a *app) switchMode(next appMode) {
 	default:
 		a.startDouyinServices()
 	}
-	if next != modeHongguo && len(a.pages) > 0 {
+	if a.isShortVideo() && len(a.pages) > 0 {
 		a.paused = a.cur().paused
 		a.fill()
 	}
@@ -283,7 +644,7 @@ func (a *app) switchMode(next appMode) {
 }
 
 func brandBarLeftFor(goos string) float32 {
-	if goos == "windows" {
+	if goos == "windows" || goos == "linux" {
 		return 20
 	}
 	return contentLeft + 8
@@ -291,6 +652,18 @@ func brandBarLeftFor(goos string) float32 {
 
 func brandBarLeft() float32 {
 	return brandBarLeftFor(runtime.GOOS)
+}
+
+// windowButtonsInset is how far in from the left and right edges a strip
+// along a player's top edge keeps, pad clear of the window's own buttons:
+// macOS's traffic lights on the left, Windows' on the right. Only 网页全屏
+// puts the player under them; full screen hides them, and TitleBar is zero.
+func (a *app) windowButtonsInset(c *ui.Context, pad float32) (left, right float32) {
+	if !a.theater {
+		return pad, pad
+	}
+	bar := c.TitleBar()
+	return bar.Left + pad, bar.Right + pad
 }
 
 func (a *app) brandMenuLeft() float32 {
@@ -363,13 +736,41 @@ func (a *app) brandMenu(c *ui.Context, x float32) {
 			subtitle: "For You · 字幕翻译 · 直播",
 			hint:     onOff(runtime.GOOS == "darwin", "⌘3", "Ctrl+3"),
 		},
+		{
+			mode:     modeBili,
+			icon:     biliLogo,
+			title:    "MyBili",
+			subtitle: "B站首页 · 热门 · 弹幕",
+			hint:     onOff(runtime.GOOS == "darwin", "⌘4", "Ctrl+4"),
+		},
+		{
+			mode:     modeYouTube,
+			icon:     youtubeLogo,
+			title:    "MyYouTube",
+			subtitle: "YouTube · 双语字幕 · 订阅",
+			hint:     onOff(runtime.GOOS == "darwin", "⌘5", "Ctrl+5"),
+		},
+		{
+			mode:     modeRenren,
+			icon:     renrenLogo,
+			title:    "MyRenren",
+			subtitle: "人人视频 · 美剧韩剧 · 弹幕",
+			hint:     onOff(runtime.GOOS == "darwin", "⌘6", "Ctrl+6"),
+		},
+		{
+			mode:     modeTVBox,
+			icon:     tvboxLogo,
+			title:    "MyTV",
+			subtitle: "TVBox 订阅 · T4 / CMS · 直播",
+			hint:     onOff(runtime.GOOS == "darwin", "⌘7", "Ctrl+7"),
+		},
 	}
 
 	ui.Column(c.Key("brand-menu")).Absolute().Top(50).Left(x).Width(272).Padding(6).Gap(4).Radius(14).
 		Background(pal.popover).Border(1, pal.popoverBd).Shadow(0, 14, 34, -6, pal.cardShadow).ZIndex(75).Children(func() {
 		for _, it := range items {
 			active := a.mode == it.mode
-			b := ui.ButtonBase(c.Key("mode:" + it.mode.String())).Row().Padding(9, 10).Gap(10).Radius(10).
+			b := ui.ButtonBase(c.Key("mode:"+it.mode.String())).Row().Padding(9, 10).Gap(10).Radius(10).
 				AlignItems(ui.Center).FocusRing(false).Label("切换到 " + it.title)
 			switch {
 			case b.Hovered():

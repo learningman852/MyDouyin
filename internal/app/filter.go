@@ -87,13 +87,13 @@ func (a *app) recommendsShown() bool {
 	return a.recommends(p)
 }
 
-// skips is whether v stays out of p: a live room with 推荐不看直播 on, or
+// skips is whether v stays out of p: a live room with 跳过直播 on, or
 // what the filters block, in a recommendation list.
 func (a *app) skips(p *page, v dy.Video) bool {
 	if !a.recommends(p) {
 		return false
 	}
-	return a.hideLive && v.Live != nil || a.filterFor(p).blocks(v) || a.seenFeed(p) && v.ID != "" && a.ttSeen[v.ID]
+	return a.skipsLive(p) && v.Live != nil || a.filterFor(p).blocks(v) || a.seenFeed(p) && v.ID != "" && a.ttSeen[v.ID]
 }
 
 // ttStartWords are the words TikTok's filter starts with: Chinese politics
@@ -259,7 +259,6 @@ func (a *app) filterSettings(c *ui.Context, group func(string, func()), row func
 	}
 	before := *f
 	before.Words, before.Authors = slices.Clone(f.Words), slices.Clone(f.Authors)
-	beforeLive := a.hideLive
 	input := func(key string, box *ui.Handle, text *string, width float32, placeholder, label string) ui.Element {
 		var in ui.Element
 		ui.Row(c.Key(key+"-wrap")).Width(width).Height(32).PaddingX(10).Radius(8).AlignItems(ui.Center).
@@ -293,8 +292,11 @@ func (a *app) filterSettings(c *ui.Context, group func(string, func()), row func
 		ui.Text(c, "这是抖音的过滤，只作用于推荐、精选和引力场，和 TikTok 的分开。关注、搜索、作者主页照常显示全部。").FontSize(12).TextColor(pal.faint).Margin(0, 4, 4, 4)
 	}
 	group("类型", func() {
-		row("不看直播", "跳过推荐里插进来的直播间", func() {
-			ui.Switch(c.Key("hideLive"), &a.hideLive).Label("不看直播开关")
+		row("不看直播", "推荐、关注等视频流都跳过直播间（「直播」页不受影响），和「播放」里的「跳过直播」是同一个开关", func() {
+			on := a.skipLive
+			if ui.Switch(c.Key("hideLive"), &on).Label("不看直播开关").Changed() {
+				a.setSkipLive(on)
+			}
 		})
 		row("不看广告", onOff(tt, "跳过 TikTok 标了广告的视频", "跳过抖音标了广告的视频"), func() {
 			ui.Switch(c.Key("filterAds"), &f.Ads).Label("不看广告开关")
@@ -338,7 +340,7 @@ func (a *app) filterSettings(c *ui.Context, group func(string, func()), row func
 		})
 		chips("filterAuthors", f.Authors, func(w []string) { f.Authors = cleanWords(w) })
 	})
-	if !f.equal(before) || a.hideLive != beforeLive {
+	if !f.equal(before) {
 		a.pruneFiltered()
 	}
 }

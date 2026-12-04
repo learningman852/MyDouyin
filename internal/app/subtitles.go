@@ -10,6 +10,50 @@ import (
 	"douyin/internal/tiktok"
 )
 
+// subSizes are 字幕大小's choices, each scaling the size the stage gives
+// subtitles; every player's take it.
+var subSizes = []struct {
+	label string
+	scale float32
+}{{"小", 0.8}, {"标准", 1}, {"大", 1.25}, {"特大", 1.5}}
+
+func (a *app) subtitleScale() float32 {
+	for _, s := range subSizes {
+		if s.scale == a.subSize {
+			return s.scale
+		}
+	}
+	return 1
+}
+
+// subtitleFont is the size of subtitles on a stage h high: 3.2% of it, as
+// players grow captions with the picture, 15 at least, times 字幕大小.
+func (a *app) subtitleFont(h float32) float32 {
+	return max(15, h*0.032) * a.subtitleScale()
+}
+
+// subtitleSizeRow picks 字幕大小 at the foot of a subtitle menu.
+func (a *app) subtitleSizeRow(c *ui.Context, key string) {
+	ui.Box(c).FillWidth().Height(1).Margin(3, 0, 3, 0).Background(ui.RGBA(255, 255, 255, 0.12))
+	ui.Row(c.Key(key)).Gap(3).Justify(ui.Center).Role(ui.RoleRadioGroup).Label("字幕大小").Children(func() {
+		cur := a.subtitleScale()
+		for _, s := range subSizes {
+			on := s.scale == cur
+			b := ui.ButtonBase(c.Key(key + ":" + s.label)).Role(ui.RoleRadio).Checked(on).Label("字幕大小：" + s.label).
+				Height(26).PaddingX(8).Radius(6).Center().FocusRing(false)
+			if on || b.Hovered() || b.FocusVisible() {
+				b.Background(vid.press)
+			}
+			b.Children(func() {
+				ui.Text(c, s.label).FontSize(12).FontWeight(onOff(on, 700, 500)).TextColor(onOff(on, vid.accent, vid.text)).SingleLine()
+			})
+			if b.Clicked() {
+				a.subSize = s.scale
+			}
+		}
+	})
+}
+
 func (a *app) preferredSubtitleLang() string {
 	if a.subtitleLang != "" {
 		return a.subtitleLang
@@ -203,8 +247,53 @@ func (a *app) translateDesc(s *slot, quiet bool) {
 	}()
 }
 
+// commentTrans is a TikTok comment's translation: on its way (busy), or
+// come and shown in place of the text until 原文 is clicked.
+type commentTrans struct {
+	text       string
+	show, busy bool
+}
+
+// toggleCommentTranslation translates cm's text, or switches between the
+// translation and the original once it has come (#51).
+func (a *app) toggleCommentTranslation(sh *sheet, cm dy.Comment) {
+	t := sh.trans[cm.ID]
+	switch {
+	case t != nil && t.busy:
+		return
+	case t != nil && t.text != "":
+		t.show = !t.show
+		return
+	}
+	fn := a.translateText
+	if fn == nil && a.tt != nil {
+		fn = a.tt.TranslateText
+	}
+	if fn == nil {
+		a.toast = "翻译服务暂不可用"
+		return
+	}
+	if sh.trans == nil {
+		sh.trans = map[string]*commentTrans{}
+	}
+	t = &commentTrans{busy: true}
+	sh.trans[cm.ID] = t
+	text, target := cm.Text, a.subtitleTranslateTarget()
+	go func() {
+		translated, err := fn(text, target)
+		a.post(func() {
+			t.busy = false
+			if err != nil {
+				a.toast = "翻译失败：" + err.Error()
+				return
+			}
+			t.text, t.show = translated, true
+		})
+	}()
+}
+
 // subtitleOverlay renders the active WebVTT cue above the bottom caption/controls safe zone.
-func (a *app) subtitleOverlay(c *ui.Context, s *slot, at time.Duration, bottomInset float32) {
+func (a *app) subtitleOverlay(c *ui.Context, s *slot, at time.Duration, bottomInset, stageH float32) {
 	cues := a.activeSubtitleCues(s)
 	if !a.isTikTok() || a.subtitlesOff || a.clear || a.listen || s == nil || s.v.Live != nil || len(cues) == 0 {
 		return
@@ -215,9 +304,10 @@ func (a *app) subtitleOverlay(c *ui.Context, s *slot, at time.Duration, bottomIn
 	}
 	ui.Row(c.Key("subtitle-layer")).Absolute().Left(84).Right(84).Bottom(bottomInset).
 		Justify(ui.Center).AlignItems(ui.End).PassThrough().ZIndex(6).Children(func() {
-		ui.Box(c.Key("subtitle-pill")).MaxWidth(680).Padding(6, 14).Radius(10).
+		size := a.subtitleFont(stageH)
+		ui.Box(c.Key("subtitle-pill")).MaxWidth(size*42).Padding(size*0.38, size*0.85).Radius(10).
 			Background(ui.RGBA(0, 0, 0, 0.62)).PassThrough().Children(func() {
-			ui.Text(c, text).FontSize(16).FontWeight(600).TextColor(white).MaxLines(3).PassThrough()
+			ui.Text(c, text).FontSize(size).FontWeight(600).TextColor(white).MaxLines(3).PassThrough()
 		})
 	})
 }
@@ -269,6 +359,7 @@ func (a *app) subtitleMenu(c *ui.Context, s *slot) {
 				}
 			}
 		}
+		a.subtitleSizeRow(c, "subtitle-size")
 	})
 }
 
@@ -299,21 +390,13 @@ func (a *app) translateComments(sh *sheet) {
 				return
 			}
 			if sh.trans == nil {
-				sh.trans = map[string]string{}
+				sh.trans = map[string]*commentTrans{}
 			}
 			for i, id := range ids {
-				if t := strings.TrimSpace(out[i].Text); t != "" && t != cues[i].Text {
-					sh.trans[id] = t
+				if t := strings.TrimSpace(out[i].Text); t != "" && t != cues[i].Text && sh.trans[id] == nil {
+					sh.trans[id] = &commentTrans{text: t, show: true} // 原文 below switches back
 				}
 			}
 		})
 	}()
-}
-
-// sheetTrans is comment id's translation in sh, "" for none.
-func sheetTrans(sh *sheet, id string) string {
-	if sh == nil {
-		return ""
-	}
-	return sh.trans[id]
 }

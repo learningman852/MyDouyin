@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 )
 
 func TestWebIdleKeepsPageInUse(t *testing.T) {
+	t.Parallel()
 	for _, held := range []string{"script", "login", "layout", "stale timer", "comments"} {
 		t.Run(held, func(t *testing.T) {
 			a := &app{}
@@ -61,6 +63,7 @@ func TestClosedLoginPanelDoesNotRenewWebIdle(t *testing.T) {
 }
 
 func TestClosedWebCannotReopen(t *testing.T) {
+	t.Parallel()
 	w := &web{closed: true}
 	if err := w.open("https://www.douyin.com/"); err == nil {
 		t.Fatal("closed window reopened a page")
@@ -72,14 +75,15 @@ func TestClosedWebCannotReopen(t *testing.T) {
 }
 
 func TestWatchedPiggybacksOnWarmWeb(t *testing.T) {
+	t.Parallel()
 	var told []string
 	a := &app{signedIn: true, posted: make(chan func(), 16)}
 	a.web.a = a
-	a.sendWatched = func(id, uid string) error { told = append(told, id+"/"+uid); return nil }
+	a.sendWatched = func(id, uid string, _ int) error { told = append(told, id+"/"+uid); return nil }
 
 	a.markWatched(dy.Video{ID: "v1", AuthorUID: "u1"})
-	if a.watchSending || len(a.watched) != 1 || a.watchTimer == nil {
-		t.Fatalf("cold queue: sending=%v waiting=%d timer=%v", a.watchSending, len(a.watched), a.watchTimer != nil)
+	if a.telling != nil || len(a.watched) != 1 || a.watchTimer == nil {
+		t.Fatalf("cold queue: sending=%v waiting=%d timer=%v", a.telling != nil, len(a.watched), a.watchTimer != nil)
 	}
 
 	a.web.v = &mygo.WebView{}
@@ -106,8 +110,8 @@ func TestWatchedPiggybacksOnWarmWeb(t *testing.T) {
 		}
 	}
 	<-done
-	if !a.watchSending || a.watchTimer != nil {
-		t.Fatalf("warm release did not flush watched: sending=%v timer=%v", a.watchSending, a.watchTimer != nil)
+	if a.telling == nil || a.watchTimer != nil {
+		t.Fatalf("warm release did not flush watched: sending=%v timer=%v", a.telling != nil, a.watchTimer != nil)
 	}
 	select {
 	case fn := <-a.posted:
@@ -122,12 +126,13 @@ func TestWatchedPiggybacksOnWarmWeb(t *testing.T) {
 	// Each send uses the page, which would keep it up as long as videos are
 	// watched: what comes after waits for the next batch.
 	a.markWatched(dy.Video{ID: "v2", AuthorUID: "u2"})
-	if a.watchSending || len(a.watched) != 1 || a.watchTimer == nil || len(told) != 1 {
-		t.Fatalf("watched while warm: sending=%v waiting=%d timer=%v told=%q", a.watchSending, len(a.watched), a.watchTimer != nil, told)
+	if a.telling != nil || len(a.watched) != 1 || a.watchTimer == nil || len(told) != 1 {
+		t.Fatalf("watched while warm: sending=%v waiting=%d timer=%v told=%q", a.telling != nil, len(a.watched), a.watchTimer != nil, told)
 	}
 }
 
 func TestSignPageStateResetOnDestroy(t *testing.T) {
+	t.Parallel()
 	a := &app{}
 	w := &a.web
 	w.a, w.signOnly = a, true
@@ -138,12 +143,14 @@ func TestSignPageStateResetOnDestroy(t *testing.T) {
 }
 
 func TestFullPageCheckRejectsSignPage(t *testing.T) {
+	t.Parallel()
 	if !strings.Contains(fullPageCheckJS, `if (window.__mdSignPage) return "wait"`) {
 		t.Fatalf("fullPageCheckJS must wait while signPage is still mounted: %s", fullPageCheckJS)
 	}
 }
 
 func TestResolveStartupLogin(t *testing.T) {
+	t.Parallel()
 	signedCookies := []dy.Cookie{{Name: "sessionid", Value: "abc"}}
 
 	t.Run("http valid skips page check", func(t *testing.T) {
@@ -214,6 +221,7 @@ func TestResolveStartupLogin(t *testing.T) {
 // WebKit's store, as WebKit 26 answers at a cold start: no cookies until one
 // is written; and as it answers when its network process restarts: none, ever.
 func TestWholeReadDoesNotTakeAnEmptyAnswerForTheStore(t *testing.T) {
+	t.Parallel()
 	jar := []mygo.Cookie{{Name: "sessionid", Value: "abc", Domain: ".douyin.com", Path: "/"}}
 	for _, tc := range []struct {
 		name    string
@@ -250,6 +258,7 @@ func sessionValue(cs []mygo.Cookie) string {
 }
 
 func TestLoginLostKeepsLoginUnlessInvalid(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name         string
 		check        loginCheck
@@ -354,6 +363,7 @@ func TestLoginPanelOffersWebLoginOnceQRLoaded(t *testing.T) {
 }
 
 func TestLoginJSDetectsSecondVerifyWithoutHookingNatives(t *testing.T) {
+	t.Parallel()
 	for _, want := range []string{
 		`#uc-second-verify *`,
 		`second_verify_mask`,
@@ -375,5 +385,27 @@ func TestLoginJSDetectsSecondVerifyWithoutHookingNatives(t *testing.T) {
 	}
 	if !strings.Contains(captchaStateJS, `#uc-second-verify`) {
 		t.Fatalf("captchaStateJS missing #uc-second-verify")
+	}
+}
+
+func TestPageDoesNotReopenAfterCancel(t *testing.T) {
+	t.Parallel()
+	a := &app{posted: make(chan func(), 4)}
+	a.web.a = a
+	ctx, cancel := context.WithCancel(context.Background())
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.web.page(ctx)
+		done <- err
+	}()
+	// Simulate the UI goroutine cancelling ctx and destroying a.web right before
+	// running page's queued callback.
+	fn := <-a.posted
+	cancel()
+	fn()
+
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled page() = %v, want context.Canceled (must not reopen webview)", err)
 	}
 }

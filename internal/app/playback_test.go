@@ -17,6 +17,7 @@ import (
 )
 
 func TestDanmakuWindowAndLoop(t *testing.T) {
+	t.Parallel()
 	a := &app{}
 	s := &slot{danmaku: []dy.Danmaku{{At: time.Second, Text: "past"}, {At: 35 * time.Second, Text: "visible"}, {At: 50 * time.Second, Text: "next"}}, dmTo: 64 * time.Second, lastAt: 60 * time.Second}
 	a.loadDanmaku(s, 40*time.Second)
@@ -30,6 +31,7 @@ func TestDanmakuWindowAndLoop(t *testing.T) {
 }
 
 func TestDanmakuReloadKeepsFlyingComments(t *testing.T) {
+	t.Parallel()
 	a := &app{}
 	for _, at := range []time.Duration{0, 7 * time.Second, 32 * time.Second, 33 * time.Second, 64 * time.Second, 65 * time.Second} {
 		for _, reload := range []string{"seek", "resume"} {
@@ -49,6 +51,7 @@ func TestDanmakuReloadKeepsFlyingComments(t *testing.T) {
 }
 
 func TestDanmakuSkipsMissedWindows(t *testing.T) {
+	t.Parallel()
 	a := &app{dmOff: true}
 	s := &slot{dmTo: 32 * time.Second, dmLoading: true, v: dy.Video{Duration: time.Hour}}
 	a.loadDanmaku(s, 10*time.Minute)
@@ -63,6 +66,7 @@ func TestDanmakuSkipsMissedWindows(t *testing.T) {
 }
 
 func TestSeekingDoesNotAutoAdvance(t *testing.T) {
+	t.Parallel()
 	a := &app{autoNext: true}
 	s := &slot{lastAt: 42 * time.Second, seekTarget: 42 * time.Second, seeking: true}
 	if a.watch(s, time.Second) || a.watch(s, 42*time.Second) {
@@ -73,7 +77,51 @@ func TestSeekingDoesNotAutoAdvance(t *testing.T) {
 	}
 }
 
+func TestProfileSelectionBeforeQueuedAutoNext(t *testing.T) {
+	t.Parallel()
+	p := stub("@作者", 3)
+	p.grid, p.playing = true, true
+	p.list[0].v.Desc = "第一条作品"
+	p.list[1].v.Desc = "第二条作品"
+	p.list[2].v.Desc = "第三条作品"
+	a := withRoots(&app{pages: []*page{stub("推荐", 1), p}, autoNext: true, posted: make(chan func(), 8)})
+	s := p.list[0]
+	ready(t, s)
+	defer s.vp.Close()
+	tt := newTester(a)
+	for range 3 {
+		tt.Wheel(650, 300, 0, -40)
+	}
+	if p.idx != 0 {
+		t.Fatalf("scrolled past first work to %d", p.idx)
+	}
+	// The old video's clock wrapped, but navigation wins before its queued update runs.
+	s.lastAt = 30 * time.Second
+	tt.Frame()
+	var advance func()
+	select {
+	case advance = <-a.posted:
+	default:
+		t.Fatal("loop did not schedule auto-next")
+	}
+	a.back()
+	tt.Frame()
+	if err := tt.Click("第二条作品"); err != nil {
+		t.Fatal(err)
+	}
+	advance()
+	tt.Frame()
+	if p.idx != 1 || !p.playing {
+		t.Fatalf("queued auto-next overrode clicked work: index %d", p.idx)
+	}
+	tt.Wheel(650, 300, 0, -40)
+	if p.idx != 0 {
+		t.Fatalf("cannot scroll back from selected work: index %d", p.idx)
+	}
+}
+
 func TestPlaybackShowsCoverUntilFirstPicture(t *testing.T) {
+	t.Parallel()
 	p := stub("推荐", 1)
 	s := p.list[0]
 	s.v.Poster = "cover"
@@ -103,6 +151,7 @@ func TestPlaybackShowsCoverUntilFirstPicture(t *testing.T) {
 }
 
 func TestPlaybackErrorCanRetry(t *testing.T) {
+	t.Parallel()
 	p := stub("推荐", 1)
 	s := p.list[0]
 	s.loading = false
@@ -128,6 +177,7 @@ func TestPlaybackErrorCanRetry(t *testing.T) {
 }
 
 func TestNavigationKeepsPlayer(t *testing.T) {
+	t.Parallel()
 	p := stub("推荐", 1)
 	a := &app{pages: []*page{p}, paused: true}
 	s := p.list[0]
@@ -153,6 +203,7 @@ func TestNavigationKeepsPlayer(t *testing.T) {
 }
 
 func TestOnlyOneHeldPlayer(t *testing.T) {
+	t.Parallel()
 	p := stub("推荐", 3)
 	a := &app{pages: []*page{p}}
 	for _, s := range p.list {
@@ -174,6 +225,7 @@ func TestOnlyOneHeldPlayer(t *testing.T) {
 }
 
 func TestReleaseCancelsLoadingAndAllowsRetry(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &slot{loading: true, cancel: cancel, err: errors.New("failed"), loadGen: 4, dmLoading: true, danmaku: nil}
 	a := &app{}
@@ -187,6 +239,7 @@ func TestReleaseCancelsLoadingAndAllowsRetry(t *testing.T) {
 }
 
 func TestPicturesBoundDecodedSizeAndMemory(t *testing.T) {
+	t.Parallel()
 	var data bytes.Buffer
 	if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 1920, 1080))); err != nil {
 		t.Fatal(err)
@@ -210,6 +263,7 @@ func TestPicturesBoundDecodedSizeAndMemory(t *testing.T) {
 }
 
 func TestPicturesDoNotQueueOffscreenDownloads(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	gate := make(chan struct{})
 	done := make(chan func(), 16)

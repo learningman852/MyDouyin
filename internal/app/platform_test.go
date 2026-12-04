@@ -1,10 +1,15 @@
 package app
 
 import (
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,6 +83,7 @@ func TestMyTikTokModeIsolatesState(t *testing.T) {
 }
 
 func TestSettingsPersistPlatformProxyAndRegion(t *testing.T) {
+	t.Parallel()
 
 	file := filepath.Join(t.TempDir(), "settings.json")
 	a := &app{settingsFile: file, mode: modeTikTok}
@@ -85,7 +91,7 @@ func TestSettingsPersistPlatformProxyAndRegion(t *testing.T) {
 		t.Fatalf("applyProxySetting: %v", err)
 	}
 	a.applyTikTokRegion("JP")
-	a.saveSettings()
+	flushTestSettings(t, a)
 
 	b := &app{}
 	b.loadSettings(file)
@@ -158,7 +164,63 @@ func TestTikTokPhase2CapabilitiesAndUI(t *testing.T) {
 	}
 }
 
+// A foreign TikTok comment has 翻译 under it, which shows the translation in
+// its place, and 原文 brings the text back; a Chinese one has none (#51).
+func TestTikTokCommentTranslation(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	v := dy.Video{ID: "741", Desc: "你好", Author: "Alice"}
+	p := &page{title: "For You", list: []*slot{{v: v}}, done: true}
+	a := withRoots(&app{pages: []*page{p}, posted: make(chan func(), 8)})
+	a.switchMode(modeTikTok)
+	a.pages = []*page{p}
+	asked := 0
+	a.translateText = func(text, target string) (string, error) {
+		asked++
+		return "太好看了", nil
+	}
+	a.sheet = &sheet{v: v, total: 2, done: true, items: []dy.Comment{
+		{ID: "c1", Author: "Bob", Text: "so beautiful"},
+		{ID: "c2", Author: "小明", Text: "中文评论不用翻译"},
+	}}
+	tt := newTester(a)
+	tt.Frame()
+	if n := len(slices.DeleteFunc(tt.Texts(), func(s string) bool { return s != "翻译" })); n != 2 { // one button: its label and its text
+		t.Fatalf("want one 翻译, under the English comment only, got: %q", tt.Texts())
+	}
+	if err := tt.Click("翻译"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(time.Second)
+	for a.sheet.trans["c1"].busy {
+		select {
+		case fn := <-a.posted:
+			fn()
+		case <-deadline:
+			t.Fatal("comment translation did not settle")
+		}
+	}
+	tt.Frame()
+	if !tt.HasText("太好看了") || tt.HasText("so beautiful") || !tt.HasText("原文") {
+		t.Fatalf("after 翻译: %q", tt.Texts())
+	}
+	if err := tt.Click("原文"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("so beautiful") || tt.HasText("太好看了") {
+		t.Fatalf("after 原文: %q", tt.Texts())
+	}
+	if err := tt.Click("翻译"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("太好看了") || asked != 1 {
+		t.Fatalf("second 翻译 should reuse the translation, asked %d times: %q", asked, tt.Texts())
+	}
+}
+
 func TestAllowTikTokPopupOAuthHosts(t *testing.T) {
+	t.Parallel()
 	for _, u := range []string{
 		"",
 		"about:blank",
@@ -312,5 +374,221 @@ func TestTikTokAutoLoginRestoresSession(t *testing.T) {
 	}
 	if a.me.Name != "测试账号" || a.me.ID != "MS4w_me" || a.mine["作品"] == nil {
 		t.Fatalf("unexpected TikTok auto-login account: me=%+v mine=%v", a.me, a.mine)
+	}
+}
+
+// #19: MyTikTok's 关注 shows the accounts followed along its top, as Douyin's
+// does, and one opens that account's page; a failed load says why.
+func TestTikTokFollowPageShowsAccountsFollowed(t *testing.T) {
+	t.Parallel()
+	f := &page{title: "关注", grid: true, done: true}
+	var opened string
+	a := withRoots(&app{pages: []*page{f}, posted: make(chan func(), 8), signedIn: true})
+	a.mode, a.ttFollow = modeTikTok, f
+	a.follows = []dy.User{{ID: "dy-sec", Name: "抖音的关注"}}
+	a.ttFollows = []dy.User{{ID: "MS4w_bob", Name: "Bob", Handle: "bob"}, {ID: "MS4w_carol", Name: "Carol", Handle: "carol"}}
+	a.openAuthorFn = func(_ *page, name, id string) { opened = name + "|" + id }
+	tt := newTester(a)
+	if dir := os.Getenv("DY_TT_FOLLOW_SHOT"); dir != "" {
+		shoot(t, tt, filepath.Join(dir, "tt-follows.png"))
+	}
+	if !tt.HasText("Bob") || !tt.HasText("Carol") || tt.HasText("抖音的关注") {
+		t.Fatal("关注 should show the TikTok accounts followed, not Douyin's")
+	}
+	if err := tt.Click("Carol"); err != nil {
+		t.Fatal(err)
+	}
+	if opened != "Carol|MS4w_carol" {
+		t.Fatalf("opened %q", opened)
+	}
+
+	a.ttFollows, a.ttFollowMsg = nil, "关注列表没载入：tiktok: need login"
+	tt.Frame()
+	if !tt.HasText("关注列表没载入：tiktok: need login") {
+		t.Fatal("a failed load should say why")
+	}
+}
+
+// #25: a follow made on the phone shows in MyTikTok without a restart. The
+// account card fetches the counts anew as it opens and 关注 the accounts
+// followed as it is entered, each at most once in accountCooldown and with
+// 我的's tabs kept; a follow made here fetches 关注's list at once.
+func TestTikTokAccountRefreshes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("APPDATA", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	var following, details, lists atomic.Int32
+	following.Store(4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/passport/web/account/info/":
+			_, _ = w.Write([]byte(`{"message":"success","data":{"user_id_str":"1","sec_user_id":"MS4w_me","username":"ikun","screen_name":"Me"}}`))
+		case "/api/user/detail/":
+			details.Add(1)
+			fmt.Fprintf(w, `{"statusCode":0,"userInfo":{"user":{"id":"1","uniqueId":"ikun","nickname":"Me","secUid":"MS4w_me"},"stats":{"followingCount":%d}}}`, following.Load())
+		case "/api/user/list/":
+			lists.Add(1)
+			users := `{"user":{"id":"6","uniqueId":"bob","nickname":"Bob","secUid":"MS4w_bob"}}`
+			if following.Load() == 5 {
+				users += `,{"user":{"id":"7","uniqueId":"carol","nickname":"Carol","secUid":"MS4w_carol"}}`
+			}
+			fmt.Fprintf(w, `{"statusCode":0,"hasMore":false,"userList":[%s]}`, users)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	c, err := tiktok.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SaveCookies([]dy.Cookie{{Name: "sessionid", Value: "s", Domain: ".tiktok.com"}}); err != nil {
+		t.Fatal(err)
+	}
+	c.SetBaseURLForTest(srv.URL)
+
+	feed, follow := &page{title: "For You", done: true}, &page{title: "关注", grid: true, done: true}
+	a := withRoots(&app{pages: []*page{feed}, posted: make(chan func(), 16)})
+	a.tt, a.mode, a.ttFeed, a.ttFollow = c, modeTikTok, feed, follow
+	a.startTikTokLogin()
+	drain(t, a, func() bool { return a.me.Following == 4 && len(a.ttFollows) == 1 })
+	works := a.mine["作品"]
+
+	// Followed on the phone: the card, opened, shows it.
+	following.Store(5)
+	tt := newTester(a)
+	pic, ok := tt.Find("Me")
+	if !ok {
+		t.Fatal("no account picture in the top bar")
+	}
+	hover := func() { tt.Move(pic.X+pic.W/2, pic.Y+pic.H/2); tt.Frame() }
+	leave := func() { tt.Move(10, 700); tt.Advance(time.Second); tt.Frame() }
+	hover()
+	drain(t, a, func() bool { return a.me.Following == 5 })
+	if a.mine["作品"] != works {
+		t.Fatal("a refresh rebuilt 我的's tabs")
+	}
+	leave()
+	hover()
+	leave()
+	if n := details.Load(); n != 2 {
+		t.Fatalf("profile fetched %d times, want 2: once at login, once as the card opened", n)
+	}
+
+	// 关注 entered: the list anew, the counts not again within the cooldown.
+	if err := tt.Click("关注"); err != nil {
+		t.Fatal(err)
+	}
+	drain(t, a, func() bool { return len(a.ttFollows) == 2 })
+	if details.Load() != 2 {
+		t.Fatal("关注 fetched the counts again within the cooldown")
+	}
+
+	// Followed here: the list again at once, cooldown or not.
+	a.setFollowed = func(string, string, bool) (int, error) { return 1, nil }
+	a.signedIn = true
+	a.toggleFollow("MS4w_dave", "8", "Dave", 0)
+	drain(t, a, func() bool { return lists.Load() == 3 })
+
+	// Past the cooldown the card asks again.
+	a.ttSync.me.at = time.Now().Add(-accountCooldown)
+	hover()
+	drain(t, a, func() bool { return details.Load() == 3 })
+
+	// Signed in again as the same account: 我的's tabs stay as they were.
+	n := lists.Load()
+	a.loadTikTokAccount()
+	drain(t, a, func() bool { return lists.Load() > n && len(a.posted) == 0 })
+	if a.mine["作品"] != works {
+		t.Fatal("signing in again rebuilt 我的's tabs")
+	}
+}
+
+// A TikTok author's videos TikTok answers empty, as it does a device it has
+// flagged, say so rather than TikTok's raw reply, on the author's page and
+// in TA的作品 beside a video (#60, #51's screenshot).
+func TestTikTokAuthorVideosHeldBack(t *testing.T) {
+	t.Setenv("HOME", t.TempDir()) // tiktok.New reads TikTok/cookies.json under it
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/post/item_list/") {
+			w.WriteHeader(http.StatusNotFound)
+		} // an empty reply: held back
+	}))
+	defer srv.Close()
+	c, err := tiktok.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetBaseURLForTest(srv.URL)
+	feed := &page{title: "For You", done: true}
+	a := withRoots(&app{pages: []*page{feed}, posted: make(chan func(), 16)})
+	a.tt, a.mode, a.ttFeed = c, modeTikTok, feed
+	a.openAuthor(feed, "Bob", "MS4w_bob")
+	p := a.cur()
+	drain(t, a, func() bool { return p.msg != "" })
+	if p.msg != ttPostsHeldBack {
+		t.Fatalf("author's page: %q", p.msg)
+	}
+	sh := &sheet{v: dy.Video{ID: "v", AuthorID: "MS4w_bob"}}
+	a.showSheetTab(sh, sheetTabAuthor)
+	drain(t, a, func() bool { return sh.author.msg != "" })
+	if sh.author.msg != ttPostsHeldBack {
+		t.Fatalf("TA的作品: %q", sh.author.msg)
+	}
+}
+
+// In MyTikTok (#42): 收藏 sends the author's secUid as TikTok's web app does;
+// the LIVE list, whose API TikTok took away, says so and stops asking; what
+// is watched or put in 稍后再看 is not written to Douyin.
+func TestTikTokWritesAndGoneAPI(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	var collect string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/item/collect/":
+			collect = r.URL.RawQuery
+			io.WriteString(w, `{"status_code":0}`)
+		default: // as TikTok answers a path it has no API at
+			io.WriteString(w, `{"status_code":0,"status_msg":"url doesn't match"}`)
+		}
+	}))
+	defer srv.Close()
+	c, err := tiktok.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetBaseURLForTest(srv.URL)
+	feed := &page{title: "For You", done: true}
+	a := withRoots(&app{pages: []*page{feed}, posted: make(chan func(), 16)})
+	a.tt = c
+	a.swapVideoState(true)
+	a.mode, a.signedIn = modeTikTok, true
+	var douyin []string
+	a.sendWatched = func(id, _ string, _ int) error { douyin = append(douyin, "watched "+id); return nil }
+	a.setLater = func(id string, _ bool) error { douyin = append(douyin, "later "+id); return nil }
+
+	s := &slot{v: dy.Video{ID: "71", AuthorID: "MS4w_bob"}}
+	a.collect(s)
+	drain(t, a, func() bool { return !s.saving })
+	if !strings.Contains(collect, "itemId=71") || !strings.Contains(collect, "secUid=MS4w_bob") || !s.v.Saved {
+		t.Fatalf("collect sent %q, saved %v, toast %q", collect, s.v.Saved, a.toast)
+	}
+
+	// No WebView to go to the LIVE page with: the list stops on the reason,
+	// and asking again keeps it up rather than a blank "no more".
+	live := &page{title: "直播", next: c.LiveRooms()}
+	for range 2 {
+		live.done = false
+		a.more(live)
+		drain(t, a, func() bool { return !live.fetching })
+		if !live.done || !strings.Contains(live.msg, "直播列表没拿到") {
+			t.Fatalf("live page: done %v, msg %q", live.done, live.msg)
+		}
+	}
+
+	a.markWatched(s.v)
+	a.toggleLater(s.v)
+	if len(douyin) != 0 || len(a.watched) != 0 {
+		t.Fatalf("written to Douyin from MyTikTok: %v, queued %d", douyin, len(a.watched))
 	}
 }

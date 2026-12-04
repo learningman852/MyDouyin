@@ -129,6 +129,7 @@ type Client struct {
 	savedCookies      []byte
 	webMu             sync.RWMutex
 	web               dy.Web
+	pageMu            sync.RWMutex // held to write by a trip to the LIVE page (liveFeed), to read by API calls through web
 	webUA             atomic.Value // string captured from WebView navigator.userAgent
 	region            atomic.Value // string, e.g. "US"
 	lang              atomic.Value // string, e.g. "en"
@@ -397,15 +398,32 @@ func classifyNonJSONReply(text, finalURL string, hasSDK bool) error {
 	return fmt.Errorf("TikTok 返回网页而非数据（%s），请确认海外代理可用或在设置中登录 TikTok", strings.TrimSpace(extra))
 }
 
+// csrfToken is the tt-csrf-token header TikTok's web app puts on every write:
+// the tt_csrf_token cookie echoed back, which the server checks against the
+// cookie. The cookie is HttpOnly, so page scripts cannot read it; Go holds it.
+func (c *Client) csrfToken(method string) string {
+	if method != http.MethodPost {
+		return ""
+	}
+	return c.cookies().csrfToken
+}
+
 func (c *Client) callViaWeb(w dy.Web, method, relURL, body string) ([]byte, error) {
+	c.pageMu.RLock()
+	defer c.pageMu.RUnlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
+	if method == http.MethodPost {
+		// The page sends its own cookie store's token, which may be newer than ours.
+		c.SyncCookies()
+	}
 	loggedIn := "false"
 	if c.cookies().sessionID != "" {
 		loggedIn = "true"
 	}
-	args, _ := json.Marshal([]string{method, relURL, body, loggedIn, c.cookies().csrfToken})
-	js := "const [method, rawUrl, body, goLoggedIn, goCsrf] = " + string(args) + `;
+	args, _ := json.Marshal([]string{method, relURL, body, loggedIn, c.csrfToken(method)})
+	js := "const [method, rawUrl, body, goLoggedIn, csrfToken] = " + string(args) + `;
+const goCsrf = csrfToken;
 let rel = rawUrl.startsWith("http") ? new URL(rawUrl).pathname + new URL(rawUrl).search : rawUrl;
 const getCookie = (name) => {
   const m = document.cookie.match(new RegExp("(?:^|;\\s*)" + name + "=([^;]+)"));
@@ -415,7 +433,7 @@ const addParam = (k, v) => {
   if (!v || rel.includes(k + "=")) return;
   rel += (rel.includes("?") ? "&" : "?") + k + "=" + encodeURIComponent(v);
 };
-let wid = "", odinId = "", pageRegion = "", webIdTime = "", pageLoggedIn = false;
+let wid = "", odinId = "", pageRegion = "", webIdTime = "", pageCsrf = "", pageLoggedIn = false;
 try {
   const el = document.getElementById("__UNIVERSAL_DATA_FOR_REHYDRATION__");
   if (el && el.textContent) {
@@ -426,10 +444,12 @@ try {
       if (ctx.odinId) odinId = String(ctx.odinId);
       if (ctx.region) pageRegion = String(ctx.region);
       if (ctx.webIdCreatedTime) webIdTime = String(ctx.webIdCreatedTime);
+      if (ctx.csrfToken) pageCsrf = String(ctx.csrfToken);
       if (ctx.user && (ctx.user.uid || ctx.user.secUid)) pageLoggedIn = true;
     }
   }
 } catch {}
+const postCsrf = csrfToken || pageCsrf;
 const isLogin = (goLoggedIn === "true" || pageLoggedIn || !!getCookie("sessionid"));
 addParam("WebIdLastTime", webIdTime || String(Math.floor(Date.now() / 1000)));
 addParam("channel", "tiktok_web");
@@ -491,6 +511,7 @@ const doFetch = async (targetUrl) => {
     const opts = { method, credentials: "include", headers };
     if (method === "POST") {
       headers["content-type"] = "application/x-www-form-urlencoded; charset=UTF-8";
+      if (postCsrf) headers["tt-csrf-token"] = postCsrf;
       opts.body = body;
       await writeHeaders(targetUrl, (k, v) => { headers[k] = v; });
     }
@@ -531,6 +552,7 @@ const doXHR = async (targetUrl) => {
   xhr.setRequestHeader("Accept", "application/json, text/plain, */*");
   if (method === "POST") {
     xhr.setRequestHeader("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
+    if (postCsrf) xhr.setRequestHeader("tt-csrf-token", postCsrf);
   }
   for (const k in pre) xhr.setRequestHeader(k, pre[k]);
   xhr.onload = () => {
@@ -640,6 +662,12 @@ return res;`
 	// Keep tt_chain_token & msToken fresh for CDN video playback.
 	c.SyncCookies()
 	if res.Status != http.StatusOK {
+		// A 400 still carries TikTok's reason, e.g. "login required".
+		if body := []byte(res.Text); json.Valid(body) {
+			if serr := checkTikTokStatus(body); serr != nil {
+				return nil, fmt.Errorf("tiktok: HTTP %d: %w", res.Status, serr)
+			}
+		}
 		return nil, fmt.Errorf("tiktok: HTTP %d", res.Status)
 	}
 	trimmed := strings.TrimSpace(res.Text)
@@ -664,10 +692,10 @@ func (c *Client) callDirect(method, fullURL, body string) ([]byte, error) {
 	}
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-		if t := c.cookies().csrfToken; t != "" {
-			req.Header.Set("tt-csrf-token", t) // a write is a 403 without it
-		}
 		req.Header.Set("x-secsdk-csrf-token", "DOWNGRADE")
+	}
+	if tok := c.csrfToken(method); tok != "" {
+		req.Header.Set("tt-csrf-token", tok)
 	}
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Referer", BaseURL+"/")
@@ -692,6 +720,10 @@ func (c *Client) callDirect(method, fullURL, body string) ([]byte, error) {
 	return b, nil
 }
 
+// ErrNoSuchAPI is TikTok's answer to a path it has no API at: status 0 and
+// "url doesn't match", which reads as success unless checked for.
+var ErrNoSuchAPI = errors.New("TikTok 网页版已经没有这个接口了（url doesn't match）")
+
 func checkTikTokStatus(b []byte) error {
 	var st struct {
 		StatusCode  int    `json:"statusCode"`
@@ -709,6 +741,16 @@ func checkTikTokStatus(b []byte) error {
 	}
 	if code == 10000 || st.VerifyEvent != "" {
 		return ErrVerify
+	}
+	// TikTok answers a path it has no API at with status 0 and this message:
+	// not a success.
+	if code == 0 && strings.EqualFold(firstNonEmpty(st.StatusMsg, st.StatusMsg2), "url doesn't match") {
+		return ErrNoSuchAPI
+	}
+	// "request ghosted": TikTok took the write and dropped it, answering as
+	// if it went through.
+	if code == 0 && strings.EqualFold(firstNonEmpty(st.StatusMsg, st.StatusMsg2), "request ghosted") {
+		return errors.New("TikTok 没有接受这次操作，可能把这台设备当成了机器人（request ghosted）")
 	}
 	if code == 8 || code == 2483 || code == 2154 || code == 10004 {
 		return ErrNeedLogin
@@ -767,6 +809,8 @@ func (c *Client) extractPageItems() ([]dy.Video, error) {
 	if w == nil {
 		return nil, errors.New("tiktok: no web page")
 	}
+	c.pageMu.RLock()
+	defer c.pageMu.RUnlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	const js = `
@@ -830,11 +874,15 @@ func (c *Client) fetchItemList(path, extra string) ([]dy.Video, error) {
 	return vs, nil
 }
 
-// FollowFeed pages through videos from followed creators.
+// FollowFeed pages through videos from followed creators. Without pullType
+// and level TikTok answers 400 "missing required fields"; like its web app,
+// the first page pulls with 1, later ones with 2, and level comes back with
+// each page.
 func (c *Client) FollowFeed() dy.Pager[dy.Video] {
-	cursor := int64(0)
+	cursor, level, pullType := int64(0), int64(1), 1
 	return pager(func() ([]dy.Video, bool, error) {
-		b, err := c.call(http.MethodGet, "/api/following/item_list/", fmt.Sprintf("count=15&cursor=%d", cursor), "")
+		q := fmt.Sprintf("count=15&cursor=%d&pullType=%d&level=%d&isResetCounterUsed=true", cursor, pullType, level)
+		b, err := c.call(http.MethodGet, "/api/following/item_list/", q, "")
 		if err != nil {
 			return nil, false, err
 		}
@@ -844,6 +892,7 @@ func (c *Client) FollowFeed() dy.Pager[dy.Video] {
 		var r struct {
 			ItemList []ttItem `json:"itemList"`
 			Cursor   flexInt  `json:"cursor"`
+			Level    flexInt  `json:"level"`
 			HasMore  bool     `json:"hasMore"`
 		}
 		if err := json.Unmarshal(b, &r); err != nil {
@@ -851,10 +900,54 @@ func (c *Client) FollowFeed() dy.Pager[dy.Video] {
 		}
 		next := int64(r.Cursor)
 		more := r.HasMore && next != cursor
-		cursor = next
+		cursor, pullType = next, 2
+		if r.Level > 0 {
+			level = int64(r.Level)
+		}
 		return parseItems(r.ItemList), more, nil
 	})
 }
+
+// userList pages through one of the signed-in user's lists of accounts on
+// /api/user/list/, by its scene, sending back the cursors each page answers,
+// as TikTok's web app does. It ends where the cursors stop moving.
+func (c *Client) userList(scene int) dy.Pager[dy.User] {
+	var maxCursor, minCursor int64
+	return pager(func() ([]dy.User, bool, error) {
+		q := fmt.Sprintf("scene=%d&count=30&maxCursor=%d&minCursor=%d", scene, maxCursor, minCursor)
+		b, err := c.call(http.MethodGet, "/api/user/list/", q, "")
+		if err != nil {
+			return nil, false, err
+		}
+		if err := checkTikTokStatus(b); err != nil {
+			return nil, false, err
+		}
+		var r struct {
+			UserList  []ttUserDetail `json:"userList"`
+			MaxCursor flexInt        `json:"maxCursor"`
+			MinCursor flexInt        `json:"minCursor"`
+			HasMore   bool           `json:"hasMore"`
+		}
+		if err := json.Unmarshal(b, &r); err != nil {
+			return nil, false, err
+		}
+		out := make([]dy.User, len(r.UserList))
+		for i, u := range r.UserList {
+			out[i] = u.toUser()
+		}
+		moved := int64(r.MaxCursor) != maxCursor || int64(r.MinCursor) != minCursor
+		maxCursor, minCursor = int64(r.MaxCursor), int64(r.MinCursor)
+		return out, r.HasMore && moved, nil
+	})
+}
+
+// Following pages through the accounts the signed-in user follows (scene
+// 21, WEBSCENE_FOLLOWINGLIST_ALL in TikTok's web app).
+func (c *Client) Following() dy.Pager[dy.User] { return c.userList(21) }
+
+// Followers pages through the accounts following the signed-in user (scene
+// 67, WEBAPP_USER_LIST_FOLLOWER in TikTok's web app).
+func (c *Client) Followers() dy.Pager[dy.User] { return c.userList(67) }
 
 // Search pages through TikTok videos matching keyword.
 func (c *Client) Search(keyword string) dy.Pager[dy.Video] {
@@ -937,8 +1030,36 @@ func (c *Client) SearchUsers(keyword string) ([]dy.User, error) {
 	return out, nil
 }
 
-// Profile fetches a creator's profile by secUid or uniqueId.
+// Profile fetches a creator's profile by secUid or uniqueId. Given a
+// uniqueId, a failed /api/user/detail/ falls back to the creator's page.
 func (c *Client) Profile(secUID string) (dy.User, error) {
+	return c.ProfileWithHandle(secUID, "")
+}
+
+// ProfileWithHandle fetches a creator's profile by secUid (or uniqueId).
+// When /api/user/detail/ fails or returns empty, it falls back to /@handle
+// using handle (or secUID itself when it is already a uniqueId).
+func (c *Client) ProfileWithHandle(secUID, handle string) (dy.User, error) {
+	u, err := c.userDetail(secUID)
+	if err == nil && u.ID == "" {
+		err = errors.New("tiktok: user detail is empty")
+	}
+	if err == nil {
+		return u, nil
+	}
+	handle = strings.TrimSpace(handle)
+	if handle == "" && !strings.HasPrefix(secUID, "MS4w") {
+		handle = secUID
+	}
+	if handle != "" {
+		if pu, perr := c.profileFromPage(handle); perr == nil {
+			return pu, nil
+		}
+	}
+	return dy.User{}, err
+}
+
+func (c *Client) userDetail(secUID string) (dy.User, error) {
 	param := "secUid=" + url.QueryEscape(secUID)
 	if !strings.HasPrefix(secUID, "MS4w") {
 		param = "uniqueId=" + url.QueryEscape(secUID)
@@ -957,6 +1078,39 @@ func (c *Client) Profile(secUID string) (dy.User, error) {
 		return dy.User{}, err
 	}
 	return r.UserInfo.toUser(), nil
+}
+
+// profileFromPage reads the profile TikTok embeds in /@handle, which its own
+// profile header renders from; /api/user/detail/ can answer an empty body
+// where that page still has the data (#19).
+func (c *Client) profileFromPage(handle string) (dy.User, error) {
+	w := c.getWeb()
+	if w == nil {
+		return dy.User{}, errors.New("tiktok: no web page")
+	}
+	c.pageMu.RLock()
+	defer c.pageMu.RUnlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	path, _ := json.Marshal("/@" + url.PathEscape(handle))
+	js := "const r = await fetch(" + string(path) + `, { credentials: "include" });
+const doc = new DOMParser().parseFromString(await r.text(), "text/html");
+const el = doc.getElementById("__UNIVERSAL_DATA_FOR_REHYDRATION__");
+if (!el) return null;
+const d = JSON.parse(el.textContent).__DEFAULT_SCOPE__["webapp.user-detail"];
+return (d && d.userInfo) || null;`
+	raw, err := w.Eval(ctx, js)
+	if err != nil {
+		return dy.User{}, err
+	}
+	var info ttUserDetail
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return dy.User{}, err
+	}
+	if info.User.UniqueID == "" {
+		return dy.User{}, fmt.Errorf("tiktok: no profile data on /@%s", handle)
+	}
+	return info.toUser(), nil
 }
 
 // Posts pages through a creator's published videos.
@@ -1222,12 +1376,13 @@ func (c *Client) SetCommentLiked(videoID, commentID string, _ bool, on bool) err
 }
 
 // SetSaved bookmarks or unbookmarks a TikTok video via the authenticated WebView.
-func (c *Client) SetSaved(id string, on bool) error {
-	action := "0"
+// The web app sends the author's secUid along (collectVideo).
+func (c *Client) SetSaved(id, authorSecUID string, on bool) error {
+	action := "2" // the web app's ITEM_CANCEL_COLLECT
 	if on {
-		action = "1"
+		action = "1" // ITEM_COLLECT
 	}
-	b, err := c.call(http.MethodPost, "/api/commit/item/collect/", fmt.Sprintf("aweme_id=%s&action=%s", url.QueryEscape(id), action), "")
+	b, err := c.call(http.MethodPost, "/api/item/collect/", fmt.Sprintf("itemId=%s&action=%s&secUid=%s", url.QueryEscape(id), action, url.QueryEscape(authorSecUID)), "")
 	if err != nil {
 		return err
 	}
@@ -1240,13 +1395,26 @@ func (c *Client) SetFollowed(uid, secUID string, on bool) (int, error) {
 	if on {
 		typ = "1"
 	}
-	q := fmt.Sprintf("user_id=%s&sec_user_id=%s&type=%s", url.QueryEscape(uid), url.QueryEscape(secUID), typ)
-	b, err := c.call(http.MethodPost, "/api/commit/follow/user/", q, "")
+	// As TikTok's web app sends it (postCommitFollowUser): from 18, channel Hot.
+	q := fmt.Sprintf("user_id=%s&sec_user_id=%s&type=%s&action_type=%s&from=18&channel_id=0&from_pre=0&fromWeb=1",
+		url.QueryEscape(uid), url.QueryEscape(secUID), typ, typ)
+	b, err := c.call(http.MethodPost, "/api/follow/", q, "") // the web app's postCommitFollowUserV2
 	if err != nil {
 		return 0, err
 	}
 	if err := checkTikTokStatus(b); err != nil {
 		return 0, err
+	}
+	// The reply says where the follow stands; a status 0 alone is no proof
+	// it was made.
+	var r struct {
+		FollowStatus *int `json:"follow_status"`
+	}
+	if json.Unmarshal(b, &r) == nil && r.FollowStatus != nil {
+		if on && *r.FollowStatus == 0 {
+			return 0, errors.New("TikTok 没有关注上（follow_status 0）")
+		}
+		return *r.FollowStatus, nil
 	}
 	if on {
 		return 1, nil
@@ -1315,6 +1483,43 @@ func (c *Client) Image(u string) ([]byte, error) {
 		return nil, fmt.Errorf("tiktok: image %s", resp.Status)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+}
+
+// Download saves a video to dst through the configured proxy, with the
+// headers the player sends: without tt_chain_token the CDN answers 403.
+// progress, when not nil, is told how much of total (-1 unknown) it has.
+func (c *Client) Download(u, dst string, progress func(done, total int64)) error {
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
+	for k, v := range c.MediaHeaders(dy.Video{}) {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.media.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("tiktok: download %s", resp.Status)
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	f, err := os.Create(dst + ".part")
+	if err != nil {
+		return err
+	}
+	_, err = dy.CopyProgress(f, resp.Body, resp.ContentLength, progress)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(dst + ".part")
+		return err
+	}
+	return os.Rename(dst+".part", dst)
 }
 
 // FetchSubtitle downloads and parses a WebVTT subtitle track over pure Go HTTP

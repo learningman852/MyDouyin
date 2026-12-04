@@ -127,15 +127,30 @@ var (
 var (
 	douyinAccent  = ui.Hex("#fe2c55")
 	hongguoAccent = ui.Hex("#ff4d3d")
+	biliAccent    = ui.Hex("#fb7299")
+	youtubeAccent = ui.Hex("#ff0033")
+	renrenAccent  = ui.Hex("#0a84ff")
+	tvboxAccent   = ui.Hex("#7c5cff")
 )
 
 // paletteFor returns the window palette for the given appearance and app mode
-// without mutating lightPal or darkPal.
+// without mutating lightPal or darkPal. Every mode shares one ground (pure
+// black when dark), so switching modes never shifts it; each has its own
+// accent only.
 func paletteFor(dark bool, mode appMode) palette {
 	p := onOff(dark, darkPal, lightPal)
-	if mode == modeHongguo {
+	switch mode {
+	case modeHongguo:
 		p.accent = hongguoAccent
-	} else {
+	case modeBili:
+		p.accent = biliAccent
+	case modeYouTube:
+		p.accent = youtubeAccent
+	case modeRenren:
+		p.accent = renrenAccent
+	case modeTVBox:
+		p.accent = tvboxAccent
+	default:
 		p.accent = douyinAccent
 	}
 	return p

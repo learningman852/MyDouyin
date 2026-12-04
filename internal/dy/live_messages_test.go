@@ -6,11 +6,15 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestLiveMessagesDecodeChatAndGift(t *testing.T) {
+	// The envelope's ID differs from the message's own, in its Common, which
+	// is what the send receipt gives back (#17).
 	msg := func(kind string, id uint64, payload pb) pb {
-		return pb(nil).str(1, kind).bytes(2, payload).uint(3, id)
+		common := pb(nil).str(1, kind).uint(2, id)
+		return pb(nil).str(1, kind).bytes(2, append(pb(nil).bytes(1, common), payload...)).uint(3, id+1000)
 	}
 	person := pb(nil).str(3, "观众甲")
 	chat := msg("WebcastChatMessage", 10, pb(nil).bytes(2, person).str(3, "你好 👋"))
@@ -28,6 +32,23 @@ func TestLiveMessagesDecodeChatAndGift(t *testing.T) {
 	want := []LiveMessage{{ID: 10, User: "观众甲", Text: "你好 👋"}, {ID: 11, User: "观众甲", Text: "小心心", GiftCount: 3}}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, error %v", got, err)
+	}
+}
+
+func TestLiveMessagesDecodeLottery(t *testing.T) {
+	const draw = 1796314320
+	const lottery = 7002348001234439123
+	msg := func(kind string, payload pb) pb { return pb(nil).str(1, kind).bytes(2, payload) }
+	batch := pb(nil).
+		bytes(1, msg("WebcastLotteryEventNewMessage", pb(nil).uint(2, lottery).uint(3, 1).uint(5, draw).str(18, "小礼物"))).
+		bytes(1, msg("WebcastLotteryDrawResultEventMessage", pb(nil).uint(2, lottery)))
+	got, err := LiveMessages(pb(nil).bytes(8, batch))
+	want := []LiveMessage{
+		{Lottery: LiveLottery{ID: lottery, DrawAt: time.Unix(draw, 0), Prize: "小礼物"}},
+		{Lottery: LiveLottery{ID: lottery}},
+	}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, error %v", got, err)
 	}
 }
 

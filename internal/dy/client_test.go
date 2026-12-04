@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"douyin/internal/media"
 	"douyin/internal/sign"
 	"encoding/json"
 	"encoding/pem"
@@ -73,7 +74,7 @@ func TestLiveFeed(t *testing.T) {
 		}
 	}
 	dst := t.TempDir() + "/v.mp4"
-	if err := c.Download(v.PlayURL, dst); err != nil {
+	if err := c.Download(v.PlayURL, dst, nil); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(dst)
@@ -551,9 +552,10 @@ func (v verifyRT) RoundTrip(*http.Request) (*http.Response, error) {
 }
 
 // An answer held back for Douyin's verification is ErrVerify. Replies held
-// back are asked of the page, not its material again: ErrVerify while the
-// page is held back too, its replies once it passed, and the page is asked
-// from then on, the client not.
+// back before the page passed are ErrVerify without asking the page: its
+// hidden, 0x0 view would mount the captcha there, born with no size, and
+// fail it (#34). Once the page passed, the page is asked from then on, the
+// client not.
 func TestVerifyHeldBack(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir) // the guard material and cookies are the user's
@@ -564,15 +566,134 @@ func TestVerifyHeldBack(t *testing.T) {
 	if _, err := c.call("GET", "/aweme/v1/web/comment/list/", "", ""); !errors.Is(err, ErrVerify) {
 		t.Fatalf("call: %v", err)
 	}
-	w := &fakeWeb{replies: []string{reply(""), reply(`{"status_code":0,"comments":[{"cid":"r1","text":"回复一"}],"cursor":1,"has_more":0}`)}}
+	w := &fakeWeb{replies: []string{reply(`{"status_code":0,"comments":[{"cid":"r1","text":"回复一"}],"cursor":1,"has_more":0}`)}}
 	c.SetWeb(w)
-	sent := n
-	if _, err := c.Replies("1", "2")(); !errors.Is(err, ErrVerify) || len(w.scripts) != 1 || !strings.Contains(w.scripts[0], "/comment/list/reply/") {
-		t.Fatalf("held back in the page too: %v, after %d scripts", err, len(w.scripts))
+	if _, err := c.Replies("1", "2")(); !errors.Is(err, ErrVerify) || len(w.scripts) != 0 {
+		t.Fatalf("held back, not passed yet: %v, the page asked %d times", err, len(w.scripts))
 	}
+	c.KeepReplyPage() // what the app does once the page passed
+	sent := n
 	rs, err := c.Replies("1", "2")()
-	if err != nil || len(rs) != 1 || rs[0].Text != "回复一" || n != sent+1 {
+	if err != nil || len(rs) != 1 || rs[0].Text != "回复一" || n != sent || !strings.Contains(w.scripts[0], "/comment/list/reply/") {
 		t.Fatalf("passed in the page: %v %v, the client asked %d times more", rs, err, n-sent)
+	}
+}
+
+// searchHeld is search's answer after some ten searches in a row, as
+// recorded 2026-11-29: status 0, nothing found, and the verification header.
+const searchHeld = `{"status_code":0,"aweme_list":null,"has_more":0,"cursor":10,"search_nil_info":{"search_nil_type":"verify_check","is_load_more":"first_flush","search_nil_item":"verify_check","text_type":9},"data":[]}`
+
+// A search held back for Douyin's verification is ErrVerify, not a search
+// that found nothing: from the client, without asking the page before it
+// passed (#34), and from the page while it is held back too. Once the page
+// has passed, its results come.
+func TestSearchHeldBack(t *testing.T) {
+	c := &Client{http: &http.Client{Transport: funcRT(func(*http.Request) (*http.Response, error) {
+		h := http.Header{"X-Vc-Bdturing-Parameters": {"eyJ0eXBlIjoidmVyaWZ5In0="}}
+		return &http.Response{StatusCode: 200, Status: "200 OK", Header: h, Body: io.NopCloser(strings.NewReader(searchHeld))}, nil
+	})}, signer: sign.New(ua)}
+	c.login.Store(&login{cookie: "sessionid=s"})
+	if _, err := c.Search("猫")(); !errors.Is(err, ErrVerify) {
+		t.Fatalf("client held back: %v", err)
+	}
+	w := &fakeWeb{replies: []string{reply(searchHeld),
+		reply(`{"status_code":0,"data":[{"aweme_info":{"aweme_id":"7","desc":"猫","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?7"]}}}}],"has_more":0,"cursor":10}`)}}
+	c.SetWeb(w)
+	if _, err := c.Search("猫")(); !errors.Is(err, ErrVerify) || len(w.scripts) != 0 {
+		t.Fatalf("held back, not passed yet: %v, the page asked %d times", err, len(w.scripts))
+	}
+	c.KeepReplyPage() // what the app does once the page passed
+	if _, err := c.Search("猫")(); !errors.Is(err, ErrVerify) {
+		t.Fatalf("page held back: %v", err)
+	}
+	vs, err := c.Search("猫")()
+	if err != nil || len(vs) != 1 || vs[0].ID != "7" {
+		t.Fatalf("page passed: %v %v", vs, err)
+	}
+	if want, _ := json.Marshal(SearchVerifyPath("猫")); !strings.Contains(w.scripts[0], strings.Trim(string(want), `"`)) {
+		t.Fatalf("page asked %q", w.scripts[0])
+	}
+}
+
+// liveSearchReply is the live search's answer in the shape recorded
+// 2026-12-03: each room is a JSON string in lives.rawdata; one has ended.
+func liveSearchReply(rooms ...string) string {
+	type entry struct {
+		Type  int `json:"type"`
+		Lives struct {
+			Raw string `json:"rawdata"`
+		} `json:"lives"`
+	}
+	r := struct {
+		Code    int     `json:"status_code"`
+		Data    []entry `json:"data"`
+		HasMore int     `json:"has_more"`
+		Cursor  int     `json:"cursor"`
+	}{Cursor: 15}
+	for _, raw := range rooms {
+		e := entry{Type: 1}
+		e.Lives.Raw = raw
+		r.Data = append(r.Data, e)
+	}
+	b, _ := json.Marshal(r)
+	return string(b)
+}
+
+// The live search lists the rooms on air found, which open as the live
+// list's do; one that has ended is left out.
+func TestSearchLive(t *testing.T) {
+	var asked *http.Request
+	body := liveSearchReply(
+		`{"id_str":"9","status":2,"title":"巅峰赛","owner":{"nickname":"国一野猪","sec_uid":"s9","web_rid":"645585351083"},"stream_url":{"hls_pull_url":"http://pull-hls.test/9.m3u8"}}`,
+		`{"id_str":"8","status":4,"title":"下播了","owner":{"nickname":"别人","web_rid":"1"},"stream_url":{"hls_pull_url":"http://pull-hls.test/8.m3u8"}}`)
+	c := &Client{http: &http.Client{Transport: funcRT(func(r *http.Request) (*http.Response, error) {
+		asked = r
+		return &http.Response{StatusCode: 200, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}, signer: sign.New(ua)}
+	c.login.Store(&login{cookie: "sessionid=s"})
+	vs, err := c.SearchLive("王者荣耀")()
+	if err != nil || len(vs) != 1 {
+		t.Fatalf("rooms: %+v %v", vs, err)
+	}
+	if v := vs[0]; v.Live == nil || v.Live.WebRID != "645585351083" || v.Author != "国一野猪" || v.Desc != "巅峰赛" || !strings.HasPrefix(v.Live.HLS, "https://") {
+		t.Fatalf("room %+v %+v", v, v.Live)
+	}
+	if q := asked.URL.Query(); asked.URL.Path != "/aweme/v1/web/live/search/" || q.Get("search_channel") != "aweme_live" || q.Get("keyword") != "王者荣耀" {
+		t.Fatalf("asked %s", asked.URL)
+	}
+}
+
+// The live list goes on past a page of rooms already shown, as one with no
+// login gets often, and ends after three such pages in a row.
+func TestLiveRoomsPastRepeats(t *testing.T) {
+	roomJSON := func(id string) string {
+		return `{"type":1,"data":{"id_str":"` + id + `","owner":{"nickname":"n` + id + `","web_rid":"` + id + `"},"stream_url":{"hls_pull_url":"http://pull-hls.test/` + id + `.m3u8"}}}`
+	}
+	pages := []string{"1,2", "1,2", "3", "3", "3", "3", "4"}
+	asked := 0
+	c := &Client{http: &http.Client{Transport: funcRT(func(r *http.Request) (*http.Response, error) {
+		var entries []string
+		for _, id := range strings.Split(pages[min(asked, len(pages)-1)], ",") {
+			entries = append(entries, roomJSON(id))
+		}
+		asked++
+		body := `{"status_code":0,"data":[` + strings.Join(entries, ",") + `]}`
+		return &http.Response{StatusCode: 200, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}, signer: sign.New(ua)}
+	c.login.Store(&login{cookie: "ttwid=t"})
+	next := c.LiveRooms()
+	var got []string
+	for range 4 {
+		vs, err := next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range vs {
+			got = append(got, v.Author)
+		}
+	}
+	if fmt.Sprint(got) != "[n1 n2 n3]" || asked != 6 {
+		t.Fatalf("got %v after %d pages", got, asked)
 	}
 }
 
@@ -683,9 +804,10 @@ func TestRepliesRecoverAfterCooldownAndReset(t *testing.T) {
 		cookies: []Cookie{{Name: "sessionid", Value: "s"}, {Name: "msToken", Value: "fresh_token"}},
 	}
 	c.SetWeb(w)
+	c.KeepReplyPage() // the page passed Douyin's verification
 
 	rs, err := c.Replies("1", "2")()
-	if err != nil || len(rs) != 1 || rs[0].Text != "网页回复" || directCalls != 1 || len(w.scripts) != 1 {
+	if err != nil || len(rs) != 1 || rs[0].Text != "网页回复" || directCalls != 0 || len(w.scripts) != 1 {
 		t.Fatalf("first fallback: rs=%+v err=%v direct=%d scripts=%d", rs, err, directCalls, len(w.scripts))
 	}
 	if c.cookies().msToken != "fresh_token" {
@@ -693,22 +815,24 @@ func TestRepliesRecoverAfterCooldownAndReset(t *testing.T) {
 	}
 
 	rs, err = c.Replies("1", "2")()
-	if err != nil || len(rs) != 1 || directCalls != 1 || len(w.scripts) != 2 {
+	if err != nil || len(rs) != 1 || directCalls != 0 || len(w.scripts) != 2 {
 		t.Fatalf("during cooldown: rs=%+v err=%v direct=%d scripts=%d", rs, err, directCalls, len(w.scripts))
 	}
 
 	holdBack = false
 	now = now.Add(6 * time.Minute)
 	rs, err = c.Replies("1", "2")()
-	if err != nil || len(rs) != 1 || rs[0].Text != "直连回复" || directCalls != 2 || len(w.scripts) != 2 {
+	if err != nil || len(rs) != 1 || rs[0].Text != "直连回复" || directCalls != 1 || len(w.scripts) != 2 {
 		t.Fatalf("after cooldown: rs=%+v err=%v direct=%d scripts=%d", rs, err, directCalls, len(w.scripts))
 	}
 
+	// Held back again past the cooldown: the page has to pass again first.
 	holdBack = true
-	if _, err := c.Replies("1", "2")(); err != nil {
-		t.Fatalf("re-enter cooldown: %v", err)
+	if _, err := c.Replies("1", "2")(); !errors.Is(err, ErrVerify) || len(w.scripts) != 2 {
+		t.Fatalf("held back past the cooldown: %v, scripts=%d", err, len(w.scripts))
 	}
 	holdBack = false
+	c.KeepReplyPage()
 	c.ResetReplyPage()
 	scriptsBefore := len(w.scripts)
 	rs, err = c.Replies("1", "2")()
@@ -792,5 +916,247 @@ func TestCommentsFallsBackToPageOnVerifyOrEmpty(t *testing.T) {
 	cs, err := c.Comments("v1")()
 	if err != nil || len(cs) != 1 || cs[0].Text != "页面评论" || len(w.scripts) != 1 {
 		t.Fatalf("comments fallback: cs=%+v err=%v scripts=%d", cs, err, len(w.scripts))
+	}
+}
+
+// fakeDouyin answers every request with reply(r) and records the requests.
+func fakeDouyin(reply func(*http.Request) string) (*Client, *[]*http.Request) {
+	var reqs []*http.Request
+	c := &Client{
+		http: &http.Client{Transport: funcRT(func(r *http.Request) (*http.Response, error) {
+			reqs = append(reqs, r)
+			return &http.Response{StatusCode: 200, Status: "200 OK", Header: http.Header{}, Body: io.NopCloser(strings.NewReader(reply(r)))}, nil
+		})},
+		signer: sign.New(ua),
+	}
+	return c, &reqs
+}
+
+func TestVideosCommentSearchPrompt(t *testing.T) {
+	const play = `"video":{"play_addr":{"url_list":["https://example.org/aweme/v1/play?id=a"]}}`
+	for _, tc := range []struct {
+		name, suggest string
+		want          SearchPrompt
+	}{
+		{"absent", ``, SearchPrompt{}},
+		{"comment_top_rec wins over an earlier feed_bottom_rec", `,"suggest_words":{"suggest_words":[
+			{"hint_text":"相关搜索","scene":"feed_bottom_rec","words":[{"word":"底部词"}]},
+			{"hint_text":" 大家都在搜： ","scene":"comment_top_rec","words":[{"word":"  "},{"word":" 荒野独居生存技巧 ","word_id":"1"}]}]}`,
+			SearchPrompt{"大家都在搜", "荒野独居生存技巧"}},
+		{"ascii colon and empty hint", `,"suggest_words":{"suggest_words":[{"hint_text":"","scene":"comment_top_rec","words":[{"word":"词"}]}]}`,
+			SearchPrompt{"大家都在搜", "词"}},
+		{"labelled 大家都在搜 in another scene", `,"suggest_words":{"suggest_words":[
+			{"hint_text":"","scene":"detail_inbox_rex","words":[{"word":"收件箱词"}]},
+			{"hint_text":"大家都在搜:","scene":"other","words":[{"word":"标注词"}]}]}`,
+			SearchPrompt{"大家都在搜", "标注词"}},
+		{"only 相关搜索", `,"suggest_words":{"suggest_words":[{"hint_text":"相关搜索","scene":"feed_bottom_rec","words":[{"word":"底部词"}]}]}`,
+			SearchPrompt{}},
+		{"comment_top_rec with no word", `,"suggest_words":{"suggest_words":[{"hint_text":"大家都在搜：","scene":"comment_top_rec","words":[]}]}`,
+			SearchPrompt{}},
+	} {
+		var list awemeList
+		if err := json.Unmarshal([]byte(`{"aweme_list":[{"aweme_id":"v",`+play+tc.suggest+`}]}`), &list); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if vs := videos(list.List); len(vs) != 1 || vs[0].CommentSearch != tc.want {
+			t.Errorf("%s: got %+v, want %+v", tc.name, vs, tc.want)
+		}
+	}
+}
+
+func TestVideosRecommendationStatus(t *testing.T) {
+	const play = `"video":{"play_addr":{"url_list":["https://example.org/aweme/v1/play?id=a"]}}`
+	for _, status := range []int{0, 1, 2} {
+		var list awemeList
+		raw := fmt.Sprintf(`{"aweme_list":[{"aweme_id":"v","user_recommend_status":%d,%s}]}`, status, play)
+		if err := json.Unmarshal([]byte(raw), &list); err != nil {
+			t.Fatal(err)
+		}
+		if vs := videos(list.List); len(vs) != 1 || vs[0].Recommended != (status == 2) {
+			t.Errorf("user_recommend_status %d decoded to %+v", status, vs)
+		}
+	}
+}
+
+func TestVideosLoudness(t *testing.T) {
+	const play = `"play_addr":{"url_list":["https://example.org/aweme/v1/play?id=a"]}`
+	for _, tc := range []struct {
+		name, meta string // meta is the JSON in video.meta's string
+		want       media.LoudnessMeta
+	}{
+		{"as the feed sends it: volume_info's Integrated wins", "", media.LoudnessMeta{Valid: true, LUFS: -23.152, Peak: 0.49545}},
+		{"numbers in strings", `{"loudness":"-11.7","peak":"0.81283"}`, media.LoudnessMeta{Valid: true, LUFS: -11.7, Peak: 0.81283}},
+		{"bare numbers", `{"loudness":-7.5,"peak":1}`, media.LoudnessMeta{Valid: true, LUFS: -7.5, Peak: 1}},
+		{"volume_info as an object", `{"loudness":"-9","volume_info":{"Loudness":-9.9,"Peak":0.5}}`, media.LoudnessMeta{Valid: true, LUFS: -9.9, Peak: 0.5}},
+		{"volume_info without Metrics", `{"loudness":"-9","peak":"1","volume_info":"{\"Loudness\":-9.9}"}`, media.LoudnessMeta{Valid: true, LUFS: -9.9, Peak: 1}},
+		{"broken volume_info keeps the top level", `{"loudness":"-9","peak":"1","volume_info":"{\"Loudness\":"}`, media.LoudnessMeta{Valid: true, LUFS: -9, Peak: 1}},
+		{"peak alone is no loudness", `{"peak":"1","format":"dash"}`, media.LoudnessMeta{}},
+		{"loudness empty", `{"loudness":"","peak":"1"}`, media.LoudnessMeta{}},
+		{"out of range", `{"loudness":"-75","peak":"1"}`, media.LoudnessMeta{}},
+		{"malformed", `{"loudness":"-9",`, media.LoudnessMeta{}},
+		{"no meta", "-", media.LoudnessMeta{}},
+	} {
+		meta := feedMeta
+		switch tc.meta {
+		case "":
+		case "-":
+			meta = `""`
+		default:
+			b, _ := json.Marshal(tc.meta)
+			meta = string(b)
+		}
+		var list awemeList
+		if err := json.Unmarshal([]byte(`{"aweme_list":[{"aweme_id":"v","video":{"meta":`+meta+`,`+play+`}}]}`), &list); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if vs := videos(list.List); len(vs) != 1 || vs[0].Loudness != tc.want {
+			t.Errorf("%s: got %+v, want %+v", tc.name, vs, tc.want)
+		}
+	}
+}
+
+// The suggest_words endpoint answers with no status_code.
+func TestCommentSearchPrompt(t *testing.T) {
+	body := `{"StabilityStatistics":{"1":"1"},"data":[{"source":"inbox","type":"inbox","words":[{"word":" "},{"word":"《奇遇》全集解说","id":"1"}]}]}`
+	c, reqs := fakeDouyin(func(*http.Request) string { return body })
+	p, err := c.CommentSearchPrompt("7708362520989355299")
+	if err != nil || p != (SearchPrompt{"大家都在搜", "《奇遇》全集解说"}) {
+		t.Fatalf("prompt %+v, %v", p, err)
+	}
+	q := (*reqs)[0].URL.Query()
+	if (*reqs)[0].URL.Path != "/aweme/v1/web/api/suggest_words/" || q.Get("from_group_id") != "7708362520989355299" || q.Get("business_id") != "30068" {
+		t.Fatalf("request %s", (*reqs)[0].URL)
+	}
+	body = `{"StabilityStatistics":{"1":"1"},"data":[]}`
+	if p, err := c.CommentSearchPrompt("v"); err != nil || p != (SearchPrompt{}) {
+		t.Fatalf("empty: %+v, %v", p, err)
+	}
+}
+
+// Self reads the signed-in account the way Profile reads another's, so the
+// top bar's card has its 作品 and 收藏 counts, 抖音号 and IP属地.
+func TestSelf(t *testing.T) {
+	body := `{"status_code":0,"user":{"sec_uid":"MS4wLjAB","nickname":"我","signature":"签名","uid":"42","unique_id":"me_1","following_count":3,"follower_count":12,"total_favorited":45,"aweme_count":7,"favoriting_count":19,"ip_location":"IP属地：上海"}}`
+	c, reqs := fakeDouyin(func(*http.Request) string { return body })
+	u, err := c.Self()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := User{ID: "MS4wLjAB", Name: "我", Signature: "签名", UID: "42", Handle: "me_1", Place: "上海",
+		Following: 3, Followers: 12, Liked: 45, Works: 7, Saves: 19}
+	if u != want || (*reqs)[0].URL.Path != "/aweme/v1/web/user/profile/self/" {
+		t.Fatalf("Self = %+v from %s", u, (*reqs)[0].URL)
+	}
+	body = `{"status_code":0,"user":{}}`
+	if _, err := c.Self(); !errors.Is(err, ErrNeedLogin) {
+		t.Fatalf("no account: %v", err)
+	}
+}
+
+func TestMixVideosFrom(t *testing.T) {
+	c, reqs := fakeDouyin(func(r *http.Request) string {
+		cur := r.URL.Query().Get("cursor")
+		return fmt.Sprintf(`{"status_code":0,"cursor":20,"has_more":0,"aweme_list":[{"aweme_id":"ep-at-%s","video":{"play_addr":{"url_list":["https://example.org/aweme/v1/play?id=a"]}}}]}`, cur)
+	})
+	for _, tc := range []struct {
+		p    Pager[Video]
+		want string
+	}{
+		{c.MixVideos("m"), "ep-at-0"},
+		{c.MixVideosFrom("m", 2), "ep-at-2"},
+		{c.MixVideosFrom("m", -3), "ep-at-0"},
+	} {
+		vs, err := tc.p()
+		if err != nil || len(vs) != 1 || vs[0].ID != tc.want {
+			t.Fatalf("want %s, got %+v, %v", tc.want, vs, err)
+		}
+	}
+	if q := (*reqs)[1].URL.Query(); q.Get("mix_id") != "m" || q.Get("cursor") != "2" {
+		t.Fatalf("request %s", (*reqs)[1].URL)
+	}
+}
+
+// feedMeta is a video.meta as the feed sent it, JSON in a string.
+const feedMeta = `"{\"bright_ratio_mean\":\"0.0139\",\"brightness_mean\":\"70.1773\",\"diff_overexposure_ratio\":\"0.0006\",\"enable_manual_ladder\":\"1\",\"format\":\"dash\",\"gear_vqm\":\"{\\\"1080p_720p\\\":0,\\\"720p_540p\\\":2}\",\"hrids\":\"260309002\",\"is_cdn_peak\":\"false\",\"is_spatial_video\":\"0\",\"isad\":\"0\",\"loudness\":\"-23.2\",\"net_info\":\"{\\\"dns_list\\\":{},\\\"c_isp\\\":3}\",\"overexposure_ratio_mean\":\"0.0018\",\"peak\":\"0.49545\",\"qprf\":\"1.000\",\"r_1\":\"8.477e+00\",\"r_10\":\"9.389e-03\",\"r_11\":\"8.790e-02\",\"r_2\":\"9.490e-02\",\"r_3\":\"2.362e-05\",\"r_4\":\"7.799e-02\",\"r_6\":\"4.200e-04\",\"r_7\":\"1.320e-02\",\"r_8\":\"5.504e-04\",\"r_9\":\"1.899e-03\",\"sdgs\":\"[\\\"1080_1_1\\\",\\\"720_1_1\\\",\\\"720_2_1\\\",\\\"720_3_1\\\",\\\"540_2_1\\\"]\",\"sr_potential\":\"{\\\"v1.0\\\":{\\\"score\\\":57.75}}\",\"sr_score\":\"1.000\",\"std_brightness\":\"4.8469\",\"strategy_tokens\":\"[\\\"online\\\",\\\"model01_0919\\\",\\\"model02_0919\\\",\\\"remove_vqe4lite\\\"]\",\"title_info\":\"{\\\"avg_br_pc\\\":62,\\\"bottom_res_add\\\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],\\\"bullet_zone\\\":0,\\\"mean_br_l\\\":[0,0,0,0,0,0],\\\"pc60_br_l\\\":[0,0,0,0,0,0],\\\"progress_bar\\\":[0,0,0],\\\"ratio_br_l\\\":[0,0,0,0,0,0],\\\"ratio_br_l_thre220\\\":[0,0,0,0,0,0],\\\"ratio_edge_l\\\":[0,0,0,0,0,0],\\\"std_br_l\\\":[0,0,0,0,0,0],\\\"top_res_add\\\":[0,0,0,0,0,0,0],\\\"version\\\":\\\"v1.0\\\"}\",\"video_meta\":\"{\\\"enable_ssl\\\":false,\\\"enable_adaptive\\\":true,\\\"volume\\\":{\\\"loudness\\\":-23.2,\\\"peak\\\":0.49545,\\\"maximum_momentary_loudness\\\":0,\\\"maximum_short_term_loudness\\\":0,\\\"loudness_range_start\\\":0,\\\"loudness_range_end\\\":0,\\\"loudness_range\\\":0,\\\"version\\\":0}}\",\"volume_info\":\"{\\\"Loudness\\\":-23.2,\\\"LoudnessRangeStart\\\":-27,\\\"Version\\\":2,\\\"LoudnessRange\\\":4.7,\\\"LoudnessRangeEnd\\\":-22.4,\\\"MaximumMomentaryLoudness\\\":-14.6,\\\"MaximumShortTermLoudness\\\":-20.2,\\\"Metrics\\\":{\\\"Version\\\":\\\"1.4.2\\\",\\\"Loudness\\\":{\\\"Integrated\\\":-23.152},\\\"Phase\\\":{\\\"RMSDownmixDiff\\\":-0.019},\\\"RMSStats\\\":{\\\"RTotal\\\":-26.637,\\\"LRDiff\\\":-0.017,\\\"LTotal\\\":-26.654,\\\"Peak\\\":-6.081}},\\\"Peak\\\":0.49545}\",\"vqs_origin\":\"65.58\"}"`
+
+// feedJSON is a page of n videos shaped like /aweme/v1/web/tab/feed/'s,
+// with suggest_words and video.meta as Douyin sends them when asked.
+func feedJSON(n int, withSuggest, withMeta bool) []byte {
+	const info = `"info":"{\"End\":0,\"Start\":0,\"ecpm_boost_tag\":false,\"log_pb\":\"{\\\"reason\\\":\\\"gq_impr_click_aweme_feedbar_rankv1:15\\\"}\",\"qrec_for_search\":\"{}\"}"`
+	var items []string
+	for i := range n {
+		meta := ""
+		if withMeta {
+			meta = `"meta":` + feedMeta + `,`
+		}
+		suggest := ""
+		if withSuggest {
+			suggest = `,"suggest_words":{"suggest_words":[{"hint_text":"大家都在搜：","icon_url":"","scene":"comment_top_rec","words":[{` + info + `,"word":"小聖云南美猴王","word_id":"7663385276849362203"},{` + info + `,"word":"第二个词","word_id":"2"}]},{"hint_text":"","scene":"detail_inbox_rex","words":[{` + info + `,"word":"收件箱","word_id":"3"}]},{"hint_text":"相关搜索","scene":"feed_bottom_rec","words":[{` + info + `,"word":"底部","word_id":"4"}]}]}`
+		}
+		items = append(items, fmt.Sprintf(`{"aweme_id":"77026852015366996%02d","desc":"视频 %d","create_time":1764000000,"author":{"nickname":"作者","uid":"1","sec_uid":"MS4wLjAB","avatar_thumb":{"url_list":["https://p3.douyinpic.com/a.jpeg"]}},"video":{"duration":15000,%s"cover":{"url_list":["https://p3.douyinpic.com/c.jpeg"]},"play_addr":{"width":1080,"height":1920,"data_size":3000000,"url_list":["https://www.douyin.com/aweme/v1/play/?video_id=v0a&ratio=1080p"]},"bit_rate":[{"gear_name":"normal_1080_0","is_h265":0,"format":"mp4","play_addr":{"width":1080,"height":1920,"data_size":3000000,"url_list":["https://www.douyin.com/aweme/v1/play/?video_id=v0b&ratio=1080p"]}},{"gear_name":"normal_720_0","is_h265":0,"format":"mp4","play_addr":{"width":720,"height":1280,"data_size":2000000,"url_list":["https://www.douyin.com/aweme/v1/play/?video_id=v0c&ratio=720p"]}}]},"statistics":{"digg_count":10,"comment_count":2,"collect_count":1,"share_count":0}%s}`, i, i, meta, suggest))
+	}
+	return []byte(`{"status_code":0,"aweme_list":[` + strings.Join(items, ",") + `]}`)
+}
+
+// Feed's work after the reply arrives: decoding a 20-video page and videos().
+func BenchmarkParseFeed(b *testing.B) {
+	for _, tc := range []struct{ suggest, meta bool }{{false, false}, {true, false}, {true, true}} {
+		body := feedJSON(20, tc.suggest, tc.meta)
+		b.Run(fmt.Sprintf("suggest_words=%v/meta=%v", tc.suggest, tc.meta), func(b *testing.B) {
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+			for b.Loop() {
+				var r awemeList
+				if err := json.Unmarshal(body, &r); err != nil {
+					b.Fatal(err)
+				}
+				if vs := videos(r.List); len(vs) != 20 || (tc.suggest && vs[19].CommentSearch.Word == "") || vs[19].Loudness.Valid != tc.meta {
+					b.Fatalf("parsed %d videos", len(vs))
+				}
+			}
+		})
+	}
+}
+
+// Followers goes by the min_time each page answers, past a first page that
+// comes back empty with more to come, as Douyin's did on 2026-12-02, and
+// stops when there is no more or the cursor stops moving.
+func TestFollowers(t *testing.T) {
+	pages := []string{
+		`{"status_code":0,"followers":[],"has_more":true,"min_time":1796202000,"max_time":1796202000}`,
+		`{"status_code":0,"followers":[{"sec_uid":"MS4w_a","nickname":"甲","signature":"签名","unique_id":"a_1","follow_status":0,"avatar_thumb":{"url_list":["https://p3/a.jpg"]}},{"sec_uid":"MS4w_b","nickname":"乙","short_id":"9","follow_status":1}],"has_more":true,"min_time":1761052763}`,
+		`{"status_code":0,"followers":[{"sec_uid":"MS4w_c","nickname":"丙"}],"has_more":true,"min_time":1761052763}`,
+	}
+	c, reqs := fakeDouyin(func(*http.Request) string { p := pages[0]; pages = pages[1:]; return p })
+	next := c.Followers("MS4w_me")
+	var got []User
+	for {
+		us, err := next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(us) == 0 {
+			break
+		}
+		got = append(got, us...)
+	}
+	want := []User{
+		{ID: "MS4w_a", Name: "甲", Signature: "签名", Handle: "a_1", Avatar: "https://p3/a.jpg"},
+		{ID: "MS4w_b", Name: "乙", Handle: "9", FollowStatus: 1},
+		{ID: "MS4w_c", Name: "丙"},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("Followers = %+v", got)
+	}
+	var cursors []string
+	for _, r := range *reqs {
+		q := r.URL.Query()
+		if r.URL.Path != "/aweme/v1/web/user/follower/list/" || q.Get("sec_user_id") != "MS4w_me" {
+			t.Fatalf("asked %s", r.URL)
+		}
+		cursors = append(cursors, q.Get("max_time")+"/"+q.Get("source_type"))
+	}
+	if fmt.Sprint(cursors) != "[0/2 1796202000/1 1761052763/1]" {
+		t.Fatalf("cursors = %v", cursors)
 	}
 }

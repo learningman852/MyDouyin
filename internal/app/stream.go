@@ -39,12 +39,25 @@ type streamPlayer struct {
 	lastUpdate, waitFrom time.Time
 	lastPos              time.Duration
 	hasPos               bool
+	room                 bool // Douyin live room with automatic reconnection
+	lastPictures         uint64
+	// MYDOUYIN_VIDEO_DIAG: whether the picture was ready, and when the
+	// position last moved on.
+	diagReady bool
+	diagMoved time.Time
 }
+
+// diagStall is the shortest stall MYDOUYIN_VIDEO_DIAG logs: a few frames.
+const diagStall = 80 * time.Millisecond
 
 // noPictureFor is how long a playing stream may show no new picture.
 const noPictureFor = 20 * time.Second
 
 var errNoPicture = errors.New("media: the stream sent no picture for 20 s")
+
+const livePictureTimeout = 5 * time.Second
+
+var errLivePictureStalled = errors.New("media: live picture stopped advancing for 5 s")
 
 func newStreamPlayer(live *media.Live, loop bool) (*streamPlayer, error) {
 	if isMobile {
@@ -72,19 +85,14 @@ func newNativePlayer(live *media.Live, loop bool) (*streamPlayer, error) {
 	return &streamPlayer{live: live, native: true, loop: loop, width: w, height: h}, nil
 }
 
+// Play and Pause leave live to the caller, which sets its sound first.
 func (p *streamPlayer) Play() {
+	if p.paused {
+		p.lastUpdate = time.Time{}
+	}
 	p.paused = false
-	p.lastUpdate = time.Time{}
-	if p.engine != nil || p.mobile {
-		p.live.Play()
-	}
 }
-func (p *streamPlayer) Pause() {
-	p.paused = true
-	if p.engine != nil || p.mobile {
-		p.live.Pause()
-	}
-}
+func (p *streamPlayer) Pause()        { p.paused = true }
 func (p *streamPlayer) Playing() bool { return !p.paused && !p.closed && p.Err() == nil }
 func (p *streamPlayer) Err() error {
 	if p.err != nil {
@@ -152,8 +160,12 @@ func (p *streamPlayer) update() {
 	if p.closed || (p.err != nil && !errors.Is(p.err, errNoPicture)) {
 		return
 	}
-	if p.engine != nil || p.mobile {
+	if p.mobile {
 		p.live.Sync()
+		return
+	}
+	if p.engine != nil {
+		p.syncEngine()
 		return
 	}
 	now := time.Now()
@@ -198,7 +210,35 @@ func (p *streamPlayer) watch(now time.Time) {
 	e := p.engine
 	// MyGo holds a muted video still while it is out of sight or the
 	// desktop asks for less motion, so only one with sound must move on.
-	p.watchState(now, e.Ready(), e.Buffering(), e.Playing() && !e.Muted(), e.Position())
+	ready, buffering, mustAdvance, pos := e.Ready(), e.Buffering(), e.Playing() && !e.Muted(), e.Position()
+	if media.VideoDiag() {
+		p.diag(now, ready, buffering, mustAdvance, pos)
+	}
+	p.watchState(now, ready, buffering, mustAdvance, pos)
+}
+
+// diag logs, for MYDOUYIN_VIDEO_DIAG, the picture becoming ready and each
+// stall of a video that must move on: no frame built for dt, which Media
+// Foundation asks for at each new picture, or the position standing still.
+// It runs before watchState, so lastUpdate and lastPos are the last frame's.
+func (p *streamPlayer) diag(now time.Time, ready, buffering, mustAdvance bool, pos time.Duration) {
+	if ready != p.diagReady {
+		p.diagReady = ready
+		media.VideoDiagf("player ready=%v pos=%v", ready, pos)
+	}
+	if !mustAdvance || p.lastUpdate.IsZero() {
+		p.diagMoved = now
+		return
+	}
+	if dt := now.Sub(p.lastUpdate); dt > diagStall {
+		media.VideoDiagf("player no frame for %v: pos=%v ready=%v buffering=%v", dt, pos, ready, buffering)
+	}
+	if pos != p.lastPos {
+		if dt := now.Sub(p.diagMoved); dt > diagStall {
+			media.VideoDiagf("player position stood %v at %v: ready=%v buffering=%v", dt, p.lastPos, ready, buffering)
+		}
+		p.diagMoved = now
+	}
 }
 
 // watchState takes whether the video must be moving on: Media Foundation
@@ -209,15 +249,23 @@ func (p *streamPlayer) watchState(now time.Time, ready, buffering, mustAdvance b
 	advancing := p.hasPos && pos != p.lastPos
 	p.lastPos, p.hasPos = pos, true
 	playing := ready && (advancing || !buffering && !mustAdvance)
+	timeout, stall := noPictureFor, errNoPicture
+	if p.room && ready && !p.engine.Muted() {
+		// MF's audio clock can advance while it presents the same texture.
+		pictures := p.engine.PictureCount()
+		playing = pictures != p.lastPictures
+		p.lastPictures = pictures
+		timeout, stall = livePictureTimeout, errLivePictureStalled
+	}
 	if p.paused || now.Sub(p.lastUpdate) > time.Second || playing {
 		p.waitFrom = now
-		if errors.Is(p.err, errNoPicture) && playing {
+		if (p.err == errNoPicture || p.err == errLivePictureStalled) && playing {
 			p.err = nil
 		}
 	}
 	p.lastUpdate = now
-	if p.err == nil && now.Sub(p.waitFrom) > noPictureFor {
-		p.err = errNoPicture
+	if p.err == nil && now.Sub(p.waitFrom) >= timeout {
+		p.err = stall
 	}
 }
 
@@ -230,12 +278,25 @@ func pictureWait(p videoPlayer) time.Duration {
 	return 0
 }
 
+func (p *streamPlayer) syncEngine() {
+	p.live.Sync()
+	if vp := p.live.Player(); vp != nil && vp != p.engine {
+		p.engine = vp
+		p.lastUpdate, p.waitFrom = time.Time{}, time.Now()
+		p.hasPos = false
+	}
+}
+
 func video(c *ui.Context, p videoPlayer) ui.Element {
 	if s, ok := p.(*streamPlayer); ok {
 		if s.engine != nil {
-			s.live.Sync()
-			s.watch(time.Now())
-			return ui.Video(c, s.engine)
+			s.syncEngine()
+			element := ui.Video(c, s.engine)
+			s.watch(c.Now())
+			if s.room && !s.paused {
+				c.After(500 * time.Millisecond) // MF can stop waking the window on a stall.
+			}
+			return element
 		}
 		if s.mobile {
 			if s.view == nil && !s.closed {
@@ -260,4 +321,59 @@ func video(c *ui.Context, p videoPlayer) ui.Element {
 		return ui.Video(c, vp)
 	}
 	return ui.Box(c)
+}
+
+const (
+	// seekSpinnerAfter is how long a seek may wait for its data before the
+	// stage shows a spinner: a seek into what is buffered ends within it.
+	seekSpinnerAfter = 250 * time.Millisecond
+	seekPollEvery    = 100 * time.Millisecond
+)
+
+// seekWait is a seek waiting for its data, from the seek (seekMedia) until
+// the video plays on from it.
+type seekWait struct {
+	waits bool
+	since time.Time     // the frame that first saw the seek, or the play after it
+	pos   time.Duration // the position last seen, -1 before one
+}
+
+func (s *seekWait) start() { *s = seekWait{waits: true, pos: -1} }
+
+// spinning tells whether the stage shows the spinner, given whether the video
+// plays and its position, and ends the wait once the position moves on as
+// playback does. A paused video waits for nothing yet: the wait starts over
+// on play. It asks c to look again while the wait lasts.
+func (s *seekWait) spinning(c *ui.Context, playing bool, pos time.Duration) bool {
+	if !s.waits {
+		return false
+	}
+	now := c.Now()
+	movedOn := s.pos >= 0 && pos > s.pos && pos-s.pos < time.Second
+	s.pos = pos
+	if !playing || s.since.IsZero() {
+		s.since = now
+	}
+	if !playing {
+		return false
+	}
+	if movedOn {
+		*s = seekWait{}
+		return false
+	}
+	if wait := seekSpinnerAfter - now.Sub(s.since); wait > 0 {
+		c.After(wait)
+		return false
+	}
+	c.After(seekPollEvery)
+	return true
+}
+
+// seekSpinner shows, over a stage, that a seek waits for its data.
+func seekSpinner(c *ui.Context, key string) {
+	ui.Column(c.Key(key)).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().ZIndex(13).Children(func() {
+		ui.Box(c).Size(56, 56).Radius(28).Background(ui.RGBA(0, 0, 0, 0.55)).Center().PassThrough().Children(func() {
+			ui.Spinner(c).Size(26, 26).TextColor(white).Label("正在缓冲")
+		})
+	})
 }

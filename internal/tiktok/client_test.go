@@ -104,7 +104,7 @@ func TestParseItemsSelectsH264AndQualities(t *testing.T) {
 		t.Fatalf("got %d videos, want 1", len(vs))
 	}
 	v := vs[0]
-	if v.ID != "741234567890" || v.Author != "Alice" || v.AuthorID != "MS4wLjABAAAA_alice" {
+	if v.ID != "741234567890" || v.Author != "Alice" || v.AuthorID != "MS4wLjABAAAA_alice" || v.AuthorHandle != "alice_tt" {
 		t.Fatalf("unexpected video meta: %+v", v)
 	}
 	// Default smart pick prefers smallest H.264 stream (720P).
@@ -635,5 +635,269 @@ func TestTikTokNativeTranslateEndpointsAndCLAInfo(t *testing.T) {
 	}, "zh-CN")
 	if err != nil || len(cues) != 1 || cues[0].Text != "原生中文字幕" {
 		t.Fatalf("TranslateSubtitle = %+v, %v", cues, err)
+	}
+}
+
+// #19: the following feed sends the fields TikTok requires, passes the level
+// it gets back, and a 400 saying "login required" asks for a login.
+func TestFollowFeedSendsPullTypeAndLevel(t *testing.T) {
+	c, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	var queries []string
+	page := 0
+	c.SetWeb(&stubWeb{reply: func(js string) ([]byte, error) {
+		rel := js[strings.Index(js, "/api/following/item_list/"):]
+		queries = append(queries, strings.ReplaceAll(rel[:strings.IndexByte(rel, '"')], `\u0026`, "&"))
+		page++
+		text := `{"statusCode":0,"cursor":"1733000000","level":3,"hasMore":true,"itemList":[{"id":"1","author":{"secUid":"MS4w_a"},"video":{"playAddr":"https://v16.tiktokcdn.com/a.mp4"}}]}`
+		if page == 2 {
+			text = `{"statusCode":0,"cursor":"1732000000","hasMore":false,"itemList":[{"id":"2","author":{"secUid":"MS4w_a"},"video":{"playAddr":"https://v16.tiktokcdn.com/b.mp4"}}]}`
+		}
+		return json.Marshal(map[string]any{"status": 200, "text": text})
+	}})
+	next := c.FollowFeed()
+	for range 2 {
+		if vs, err := next(); err != nil || len(vs) != 1 {
+			t.Fatalf("FollowFeed page = %v, %v", vs, err)
+		}
+	}
+	if !strings.Contains(queries[0], "cursor=0&pullType=1&level=1") {
+		t.Fatalf("first page query = %s", queries[0])
+	}
+	if !strings.Contains(queries[1], "cursor=1733000000&pullType=2&level=3") {
+		t.Fatalf("second page query = %s", queries[1])
+	}
+
+	c.SetWeb(&stubWeb{reply: func(string) ([]byte, error) {
+		return json.Marshal(map[string]any{"status": 400, "text": `{"statusCode":10201,"statusMsg":"login required"}`})
+	}})
+	if _, err := c.FollowFeed()(); !errors.Is(err, ErrNeedLogin) {
+		t.Fatalf("400 login required: got %v, want ErrNeedLogin", err)
+	}
+}
+
+// #19: when /api/user/detail/ answers an empty body, a profile asked for by
+// handle comes from the data embedded in the /@handle page.
+func TestProfileByHandleFallsBackToPage(t *testing.T) {
+	c, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	c.SetWeb(&stubWeb{reply: func(js string) ([]byte, error) {
+		if strings.Contains(js, "webapp.user-detail") {
+			if !strings.Contains(js, `fetch("/@alice_tt"`) {
+				t.Errorf("page fetch js: %s", js[:80])
+			}
+			return []byte(`{"user":{"id":"1001","uniqueId":"alice_tt","nickname":"Alice","secUid":"MS4w_alice"},"stats":{"followerCount":1,"followingCount":2,"heartCount":5}}`), nil
+		}
+		return json.Marshal(map[string]any{"status": 200, "text": ""})
+	}})
+	u, err := c.Profile("alice_tt")
+	if err != nil {
+		t.Fatalf("Profile: %v", err)
+	}
+	if u.Name != "Alice" || u.ID != "MS4w_alice" || u.Following != 2 || u.Followers != 1 {
+		t.Fatalf("Profile = %+v", u)
+	}
+	if _, err := c.Profile("MS4w_alice"); !errors.Is(err, ErrVerify) {
+		t.Fatalf("Profile by secUid: got %v, want the API's ErrVerify", err)
+	}
+}
+
+// #19: the accounts followed come from /api/user/list/ (scene 21), each page
+// asking from the minCursor the last one ended at.
+func TestFollowingPagesByMinCursor(t *testing.T) {
+	c, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	var queries []string
+	c.SetWeb(&stubWeb{reply: func(js string) ([]byte, error) {
+		rel := js[strings.Index(js, "/api/user/list/"):]
+		queries = append(queries, strings.ReplaceAll(rel[:strings.IndexByte(rel, '"')], `\u0026`, "&"))
+		text := `{"hasMore":true,"maxCursor":0,"minCursor":1447292191,"statusCode":0,"total":2,"userList":[{"stats":{"followerCount":4600000,"followingCount":239,"heartCount":11600000},"statsV2":{"followerCount":"4621619"},"user":{"id":"6","uniqueId":"bob","nickname":"Bob","secUid":"MS4w_bob","avatarThumb":"https://p16.tiktokcdn.com/bob.jpg","signature":"hi"}}]}`
+		if len(queries) == 2 {
+			text = `{"hasMore":false,"maxCursor":0,"minCursor":1400000000,"statusCode":0,"userList":[{"user":{"id":"7","uniqueId":"carol","secUid":"MS4w_carol"}}]}`
+		}
+		return json.Marshal(map[string]any{"status": 200, "text": text})
+	}})
+	next := c.Following()
+	var got []dy.User
+	for {
+		us, err := next()
+		if err != nil {
+			t.Fatalf("Following: %v", err)
+		}
+		if len(us) == 0 {
+			break
+		}
+		got = append(got, us...)
+	}
+	if len(got) != 2 || got[0].ID != "MS4w_bob" || got[0].Name != "Bob" || got[0].Handle != "bob" || got[0].Followers != 4600000 || got[0].Avatar == "" || got[1].Name != "carol" {
+		t.Fatalf("Following = %+v", got)
+	}
+	if len(queries) != 2 || !strings.Contains(queries[0], "scene=21&count=30&maxCursor=0&minCursor=0") || !strings.Contains(queries[1], "maxCursor=0&minCursor=1447292191") {
+		t.Fatalf("queries = %q", queries)
+	}
+}
+
+// writes calls each TikTok write endpoint once and returns the errors.
+func writes(c *Client) map[string]error {
+	_, follow := c.SetFollowed("6", "MS4w_bob", true)
+	_, publish := c.PublishComment(dy.PublishCommentReq{VideoID: "11", Text: "hi"})
+	return map[string]error{
+		"SetLiked":        c.SetLiked("11", true),
+		"SetCommentLiked": c.SetCommentLiked("11", "c1", false, true),
+		"SetSaved":        c.SetSaved("11", "MS4w_bob", true),
+		"SetFollowed":     follow,
+		"PublishComment":  publish,
+	}
+}
+
+// csrfReply answers like TikTok's double-submit check: a write passes only
+// when its tt-csrf-token header equals the tt_csrf_token cookie.
+func csrfReply(header, cookie string) string {
+	if header == "" || header != cookie {
+		return `{"status_code":10402,"status_msg":"invalid csrf token"}`
+	}
+	return `{"status_code":0,"comment":{"cid":"c2","text":"hi"}}`
+}
+
+func TestWritesViaWebSendPageCSRFToken(t *testing.T) {
+	c, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Logout() })
+	// cookies.json holds an old token; the page's cookie store has moved on.
+	_ = c.SaveCookies([]dy.Cookie{{Name: "sessionid", Value: "s"}, {Name: "tt_csrf_token", Value: "old", HTTPOnly: true}})
+	jar := []dy.Cookie{{Name: "sessionid", Value: "s"}, {Name: "tt_csrf_token", Value: "fresh", Domain: ".tiktok.com", HTTPOnly: true}}
+	c.SetWeb(&stubWeb{cookies: jar, reply: func(js string) ([]byte, error) {
+		var args []string
+		head := js[strings.Index(js, "= ")+2:]
+		if err := json.Unmarshal([]byte(head[:strings.Index(head, ";\n")]), &args); err != nil {
+			t.Fatalf("decode page args: %v", err)
+		}
+		if args[0] != http.MethodPost {
+			t.Fatalf("unexpected %s", args[0])
+		}
+		return json.Marshal(map[string]any{"status": 200, "text": csrfReply(args[len(args)-1], "fresh")})
+	}})
+	for name, err := range writes(c) {
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestWritesDirectSendCSRFHeader(t *testing.T) {
+	c, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Logout() })
+	_ = c.SaveCookies([]dy.Cookie{{Name: "sessionid", Value: "s"}, {Name: "tt_csrf_token", Value: "tok", HTTPOnly: true}})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ck, _ := r.Cookie("tt_csrf_token")
+		if ck == nil {
+			t.Fatalf("%s sent no tt_csrf_token cookie", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(csrfReply(r.Header.Get("tt-csrf-token"), ck.Value)))
+	}))
+	defer srv.Close()
+	c.SetBaseURLForTest(srv.URL)
+	for name, err := range writes(c) {
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Followers asks for scene 67, sends back both cursors each page answers, as
+// TikTok's web app does, and stops where they stop moving.
+func TestFollowersSendBackCursors(t *testing.T) {
+	c, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	var queries []string
+	replies := []string{
+		`{"statusCode":0,"hasMore":true,"maxCursor":1700000000,"minCursor":1690000000,"userList":[{"user":{"id":"6","uniqueId":"bob","nickname":"Bob","secUid":"MS4w_bob","signature":"hi","relation":2}}]}`,
+		`{"statusCode":0,"hasMore":true,"maxCursor":1700000000,"minCursor":1690000000,"userList":[{"user":{"id":"7","uniqueId":"carol","secUid":"MS4w_carol"}}]}`,
+	}
+	c.SetWeb(&stubWeb{reply: func(js string) ([]byte, error) {
+		rel := js[strings.Index(js, "/api/user/list/"):]
+		queries = append(queries, strings.ReplaceAll(rel[:strings.IndexByte(rel, '"')], `\u0026`, "&"))
+		text := replies[0]
+		replies = replies[1:]
+		return json.Marshal(map[string]any{"status": 200, "text": text})
+	}})
+	next := c.Followers()
+	var got []dy.User
+	for {
+		us, err := next()
+		if err != nil {
+			t.Fatalf("Followers: %v", err)
+		}
+		if len(us) == 0 {
+			break
+		}
+		got = append(got, us...)
+	}
+	if len(got) != 2 || got[0].ID != "MS4w_bob" || got[0].Handle != "bob" || got[0].Signature != "hi" || got[0].FollowStatus != 2 || got[1].Name != "carol" {
+		t.Fatalf("Followers = %+v", got)
+	}
+	if len(queries) != 2 || !strings.Contains(queries[0], "scene=67&count=30&maxCursor=0&minCursor=0") || !strings.Contains(queries[1], "scene=67&count=30&maxCursor=1700000000&minCursor=1690000000") {
+		t.Fatalf("queries = %q", queries)
+	}
+}
+
+func TestProfileWithHandle(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("APPDATA", t.TempDir())
+	c, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	var pageFetches []string
+	c.SetWeb(&stubWeb{reply: func(js string) ([]byte, error) {
+		if strings.Contains(js, "webapp.user-detail") {
+			pageFetches = append(pageFetches, js)
+			if !strings.Contains(js, `fetch("/@carol_tt"`) {
+				t.Errorf("unexpected page fetch js: %s", js[:min(80, len(js))])
+			}
+			return []byte(`{"user":{"id":"2001","uniqueId":"carol_tt","nickname":"Carol","secUid":"MS4w_carol","signature":"hello"},"stats":{"followerCount":10,"followingCount":3,"heartCount":42}}`), nil
+		}
+		return json.Marshal(map[string]any{"status": 200, "text": `{}`})
+	}})
+
+	u, err := c.ProfileWithHandle("MS4w_carol", "carol_tt")
+	if err != nil {
+		t.Fatalf("ProfileWithHandle with handle: %v", err)
+	}
+	if u.ID != "MS4w_carol" || u.Handle != "carol_tt" || u.Name != "Carol" || u.Followers != 10 || u.Following != 3 || u.Liked != 42 {
+		t.Fatalf("ProfileWithHandle = %+v", u)
+	}
+	if len(pageFetches) != 1 {
+		t.Fatalf("expected 1 /@handle page fetch, got %d", len(pageFetches))
+	}
+
+	pageFetches = nil
+	if _, err := c.ProfileWithHandle("MS4w_carol", ""); err == nil {
+		t.Fatal("ProfileWithHandle with empty handle: expected error, got nil")
+	}
+	if len(pageFetches) != 0 {
+		t.Fatalf("expected no /@handle fetch when handle is empty for MS4w secUid, got %d", len(pageFetches))
+	}
+
+	cm := (ttComment{
+		CID:  "c1",
+		Text: "hi",
+		User: ttCommentUser{SecUID: "MS4w_carol", UniqueID: "carol_tt", Nickname: "Carol"},
+	}).toComment()
+	if cm.AuthorID != "MS4w_carol" || cm.AuthorHandle != "carol_tt" {
+		t.Fatalf("toComment = %+v", cm)
 	}
 }

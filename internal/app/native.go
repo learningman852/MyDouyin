@@ -90,15 +90,25 @@ func (s *nativeSurface) video(c *ui.Context, p videoPlayer, cover bool, viewport
 	s.player, s.cover, s.viewport, s.radius = stream, cover, viewport, radius
 	box := ui.Box(c)
 	s.element = box
+	window, layer := s.window, stream.layer
+	zoom := c.Zoom()
 	box.Draw(func(painter *ui.Painter, r ui.Rect) {
+		// Playback can end or switch after this element is built, before it paints.
+		if s.player != stream || s.window != window || stream.layer != layer {
+			return
+		}
 		clip := videoIntersection(r, painter.Visible())
 		if clip.W <= 0 || clip.H <= 0 {
 			return
 		}
-		if err := stream.layer.PlaceIn(s.window.NativeHandle(), r, clip, cover, radius); err != nil {
+		// MyGo paints in zoomed content coordinates; the native layer uses window points.
+		toWindow := func(rect ui.Rect) ui.Rect {
+			return ui.Rect{X: rect.X * zoom, Y: rect.Y * zoom, W: rect.W * zoom, H: rect.H * zoom}
+		}
+		if err := layer.PlaceIn(window.NativeHandle(), toWindow(r), toWindow(clip), cover, radius*zoom); err != nil {
 			stream.fallback(err)
 			s.player = nil
-			s.window.Invalidate()
+			window.Invalidate()
 			return
 		}
 		s.frame, s.clip = r, clip
@@ -107,7 +117,9 @@ func (s *nativeSurface) video(c *ui.Context, p videoPlayer, cover bool, viewport
 	// AVPlayerLayer advances independently. UI wakes for seeking/readiness, the
 	// progress clock, or real danmaku; it no longer redraws every decoded frame.
 	delay := 500 * time.Millisecond
-	if stream.live.Seeking() || !stream.layer.Ready() || stream.Playing() && stream.live.UntilEnd() < time.Second {
+	if !stream.layer.Ready() {
+		delay = 16 * time.Millisecond
+	} else if stream.live.Seeking() || stream.Playing() && stream.live.UntilEnd() < time.Second {
 		delay = 30 * time.Millisecond
 	}
 	c.After(delay)

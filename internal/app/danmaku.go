@@ -137,7 +137,14 @@ func (a *app) danmakuStyle() danmakuStyle {
 }
 
 func (a *app) setDanmakuStyle(s danmakuStyle) {
-	a.dmStyle = normalizeDanmakuStyle(s)
+	next := normalizeDanmakuStyle(s)
+	if next.Size != a.dmStyle.Size || next.Weight != a.dmStyle.Weight || next.Stroke != a.dmStyle.Stroke {
+		a.dmSprites.clear()
+	}
+	if next.Size != a.dmStyle.Size {
+		a.dmBadges = nil
+	}
+	a.dmStyle = next
 }
 
 func (a *app) playSpeed() float64 {
@@ -155,7 +162,7 @@ func (a *app) dmRealFlight() time.Duration {
 // dmVideoFlight is the video-time span of one crossing, compensated by playback
 // speed so 2x playback keeps bullet comments moving at the same readable speed.
 func (a *app) dmVideoFlight() time.Duration {
-	return time.Duration(float64(a.dmRealFlight()) * a.playSpeed())
+	return time.Duration(float64(a.dmRealFlight()) * a.rate())
 }
 
 func (a *app) dmLaneHeight() int {
@@ -271,13 +278,11 @@ type dmPointer struct {
 }
 
 // dmHeld is a comment the pointer held still: how long it stood, which it
-// flies behind its time by, while it stands now since when, and whether it
-// went once let go, flying on having run into those behind it in its lane.
+// flies behind its time by, and while it stands now since when.
 type dmHeld struct {
 	by    time.Duration
 	since time.Duration
 	still bool
-	gone  bool
 }
 
 // age is how far into its flight d, held as h, is at at.
@@ -293,6 +298,31 @@ func (f *dmField) hide(d dy.Danmaku) {
 		f.lane = map[dy.Danmaku]int{}
 	}
 	f.lane[d] = -1
+}
+
+// prune drops expired entries from lane, group, and repeat so long VODs and
+// live streams do not grow dmField maps without bound.
+func (f *dmField) prune(at, flightDur time.Duration) {
+	if flightDur <= 0 {
+		flightDur = flight
+	}
+	gone := at - flightDur - f.linger
+	for d := range f.lane {
+		if d.At <= gone && f.held[d] == nil {
+			delete(f.lane, d)
+			delete(f.group, d)
+		}
+	}
+	for d := range f.group {
+		if d.At <= gone && f.held[d] == nil {
+			delete(f.group, d)
+		}
+	}
+	for k, g := range f.repeat {
+		if g.until < at {
+			delete(f.repeat, k)
+		}
+	}
 }
 
 // dmFoldKey is what two bullet comments share when they say the same: their
@@ -318,6 +348,11 @@ type dmBadge struct {
 	l             *ui.TextLayout // ×12, the × smaller, on one baseline
 	lw, lh, w, h  float32        // the text's size; the pill's
 	from, to, ink ui.Color
+	cv            *ui.Canvas
+	scale         float32
+	pxW, pxH      int
+	bakedNow      time.Time
+	bakedPass     uint32
 }
 
 type dmBadgeKey struct {
@@ -348,18 +383,45 @@ func (a *app) danmakuBadge(n int) *dmBadge {
 	b.w = b.lw + b.h*0.62
 	if a.dmBadges == nil {
 		a.dmBadges = map[dmBadgeKey]*dmBadge{}
+	} else if len(a.dmBadges) >= dmMaxBadges {
+		clear(a.dmBadges)
 	}
 	a.dmBadges[k] = b
 	return b
 }
 
-// paint draws the pill at x, centered on a line of text textH tall.
-func (b *dmBadge) paint(p *ui.Painter, x, textH float32) {
-	r := ui.Rect{X: x + dmBadgeGap, Y: (textH - b.h) / 2, W: b.w, H: b.h}
-	p.Shadow(r, b.h/2, 0, 1, 4, 0, ui.RGBA(0, 0, 0, 0.5))
-	p.FillGradient(r, ui.LinearGradient{Angle: 90, From: b.from, To: b.to}, b.h/2)
-	p.Stroke(r, ui.RGBA(255, 255, 255, 0.28), b.h/2, 1)
-	p.TextLayout(b.l, r.X+(b.w-b.lw)/2, r.Y+(b.h-b.lh)/2, b.ink)
+// paint draws the pill at x, centered on a line of text textH tall, from a
+// cached canvas so its shadow, gradient, border and text render once per scale.
+func (b *dmBadge) paint(p *ui.Painter, x, textH float32, tint ui.Color, now time.Time, pass uint32) {
+	scale := painterScale(p)
+	dipW := float32(math.Ceil(float64(b.w))) + 2*dmBadgePad
+	dipH := float32(math.Ceil(float64(b.h))) + 2*dmBadgePad
+	pxW := max(1, int(math.Ceil(float64(dipW*scale))))
+	pxH := max(1, int(math.Ceil(float64(dipH*scale))))
+	stalePass := b.cv != nil && !now.IsZero() && b.bakedNow.Equal(now) && b.bakedPass < pass
+	if b.cv == nil || b.scale != scale || b.pxW != pxW || b.pxH != pxH || stalePass {
+		if b.cv == nil || b.pxW != pxW || b.pxH != pxH {
+			b.cv = ui.NewCanvas(pxW, pxH)
+		}
+		b.scale, b.pxW, b.pxH = scale, pxW, pxH
+		b.bakedNow, b.bakedPass = now, pass
+		b.cv.Draw(p, func(cp *ui.Painter) {
+			paintScaled(cp, scale, func() {
+				r := ui.Rect{X: dmBadgePad, Y: dmBadgePad, W: b.w, H: b.h}
+				cp.Shadow(r, b.h/2, 0, 1, 4, 0, ui.RGBA(0, 0, 0, 0.5))
+				cp.FillGradient(r, ui.LinearGradient{Angle: 90, From: b.from, To: b.to}, b.h/2)
+				cp.Stroke(r, ui.RGBA(255, 255, 255, 0.28), b.h/2, 1)
+				cp.TextLayout(b.l, r.X+(b.w-b.lw)/2, r.Y+(b.h-b.lh)/2, b.ink)
+			})
+		})
+	}
+	dst := ui.Rect{
+		X: x + dmBadgeGap - dmBadgePad,
+		Y: (textH-b.h)/2 - dmBadgePad,
+		W: float32(b.pxW) / scale,
+		H: float32(b.pxH) / scale,
+	}
+	p.ImageRegion(b.cv.Bitmap(), ui.Rect{W: float32(b.pxW), H: float32(b.pxH)}, dst, ui.ImageOptions{Tint: tint})
 }
 
 // danmakuWidth is how wide a comment standing for n is, its count's pill with it.
@@ -531,9 +593,9 @@ func flyDanmakuArea[D any](a *app, f *dmField, list []D, key func(D) dy.Danmaku,
 // each from its time on, crossing in flightDur at the speed it set off with
 // until all of it, its count's pill too, has gone, in the lane of f it took as
 // it set off. The one under pt stands still while the pointer stays on it;
-// let go, it flies on from there, or goes when it would run into those behind
-// it (holdUnder). Those held come last, over the rest. next is how long until
-// the next one sets off, -1 when none is to come.
+// let go, it flies on from there across the rest of the way (holdUnder).
+// Those held come last, over the rest. next is how long until the next one
+// sets off, -1 when none is to come.
 func flyDanmakuIn[D any](a *app, f *dmField, list []D, key func(D) dy.Danmaku, at time.Duration, w, h float32, flightDur time.Duration, pt dmPointer) (out []dmFlying, next time.Duration) {
 	next = -1
 	if w <= 0 {
@@ -591,9 +653,7 @@ func flyDanmakuIn[D any](a *app, f *dmField, list []D, key func(D) dy.Danmaku, a
 		}) {
 			h := f.held[d]
 			if age := h.age(d, at); age >= 0 && age < flightDur+f.linger {
-				if !h.gone {
-					fly(d, f.lane[d], age)
-				}
+				fly(d, f.lane[d], age)
 				continue
 			}
 			// crossed, or a seek went back before it: on its own time again
@@ -609,15 +669,20 @@ func flyDanmakuIn[D any](a *app, f *dmField, list []D, key func(D) dy.Danmaku, a
 			out[i].n = g.n
 		}
 	}
-	return f.holdUnder(a, out, pt, at, w, flightDur, laneH), next
+	out = f.holdUnder(a, out, pt, at, w, flightDur, lanes, laneH)
+	if len(f.lane) > dmPruneLaneLimit || len(f.repeat) > dmPruneRepeatLimit {
+		f.prune(at, flightDur)
+	}
+	return out, next
 }
 
 // holdUnder holds still the comment of out under pt, keeping the one held
 // already while the pointer stays on it, and marks it. One held before lets
 // go: it flies on from where it stood, behind its time by how long it stood,
-// when it stays clear there of those behind it in its lane (fliesClear), and
-// else goes, taken out of out.
-func (f *dmField) holdUnder(a *app, out []dmFlying, pt dmPointer, at time.Duration, w float32, flightDur time.Duration, laneH int) []dmFlying {
+// all the way across. Where one in its lane came up on it as it stood, it
+// moves to the nearest lane it flies clear in (fliesClear), and when none is
+// clear it flies on in its own, over the rest; it never just goes.
+func (f *dmField) holdUnder(a *app, out []dmFlying, pt dmPointer, at time.Duration, w float32, flightDur time.Duration, lanes, laneH int) []dmFlying {
 	still := func(d dy.Danmaku) bool { h := f.held[d]; return h != nil && h.still }
 	hit := -1
 	if pt.over {
@@ -627,7 +692,6 @@ func (f *dmField) holdUnder(a *app, out []dmFlying, pt dmPointer, at time.Durati
 			}
 		}
 	}
-	gone := false
 	for d, h := range f.held {
 		if !h.still || hit >= 0 && d == out[hit].d {
 			continue
@@ -635,14 +699,31 @@ func (f *dmField) holdUnder(a *app, out []dmFlying, pt dmPointer, at time.Durati
 		was := d.At + h.by
 		h.by += max(0, at-h.since)
 		h.still = false
-		if !f.fliesClear(a, out, d, h, at, w, flightDur) {
-			h.gone, gone = true, true
-			if k := dmFoldKey(d.Text); f.repeat[k] != nil && f.repeat[k].d == d { // repeats set off by themselves
-				delete(f.repeat, k)
+		l := f.lane[d]
+		if i := slices.IndexFunc(out, func(fl dmFlying) bool { return fl.d == d }); i >= 0 && l >= 0 && !f.fliesClear(a, out, i, h, at, w, flightDur) {
+			for k := 1; k <= 2*lanes; k++ { // the nearest clear lane: one below, one above, two below…
+				to := l - k/2
+				if k%2 == 1 {
+					to = l + (k+1)/2
+				}
+				if to < 0 || to >= lanes {
+					continue
+				}
+				out[i].y = float32(dmTop + to*laneH)
+				if f.fliesClear(a, out, i, h, at, w, flightDur) {
+					f.lane[d] = to
+					if t := f.tail[to]; !t.used || t.at < d.At+h.by { // the next to set off there keeps clear of it
+						f.tail[to] = laneTail{at: d.At + h.by, w: a.danmakuText(d.Text).w, g: f.group[d], used: true}
+					}
+					break
+				}
+				out[i].y = float32(dmTop + l*laneH)
 			}
-			continue
+			if f.lane[d] != l {
+				continue
+			}
 		}
-		if l := f.lane[d]; l >= 0 && f.tail[l].used && f.tail[l].at == was { // the next to set off in its lane keeps clear of where it is
+		if l >= 0 && f.tail[l].used && f.tail[l].at == was { // the next to set off in its lane keeps clear of where it is
 			f.tail[l].at = d.At + h.by
 		}
 	}
@@ -661,21 +742,14 @@ func (f *dmField) holdUnder(a *app, out []dmFlying, pt dmPointer, at time.Durati
 		}
 		out[hit].held = true
 	}
-	if gone {
-		out = slices.DeleteFunc(out, func(fl dmFlying) bool { h := f.held[fl.d]; return h != nil && h.gone })
-	}
 	return out
 }
 
-// fliesClear reports whether d of out, let go at at and flying on behind its
-// time by h.by, stays clear of the others of out in its lane: those behind it,
-// which set off keeping clear of where its time had it, and those that flew
-// past it as it stood.
-func (f *dmField) fliesClear(a *app, out []dmFlying, d dy.Danmaku, h *dmHeld, at time.Duration, w float32, flightDur time.Duration) bool {
-	i := slices.IndexFunc(out, func(fl dmFlying) bool { return fl.d == d })
-	if i < 0 {
-		return false
-	}
+// fliesClear reports whether out[i], let go at at and flying on behind its
+// time by h.by, stays clear of the others of out in the lane at its y: those
+// behind it, and those ahead of it, as ones that flew past it as it stood.
+func (f *dmField) fliesClear(a *app, out []dmFlying, i int, h *dmHeld, at time.Duration, w float32, flightDur time.Duration) bool {
+	d := out[i].d
 	tw := a.danmakuText(d.Text).w
 	room := tw
 	if g := f.group[d]; g != nil {
@@ -690,10 +764,9 @@ func (f *dmField) fliesClear(a *app, out []dmFlying, d dy.Danmaku, h *dmHeld, at
 		if b := f.held[o.d]; b != nil {
 			them.at += b.by
 		}
-		// one behind keeps clear of d; d keeps clear of one ahead, as one that flew past it
-		clear := me.keepsClear(room, at, them.at, them.w, w, flightDur)
+		clear := me.keepsClear(room, at, them.at, them.w, w, flightDur) // one behind keeps clear of it
 		if o.x <= out[i].x {
-			clear = them.keepsClear(a.danmakuWidth(o.d.Text, o.n), at, me.at, tw, w, flightDur)
+			clear = them.keepsClear(a.danmakuWidth(o.d.Text, o.n), at, me.at, tw, w, flightDur) // it keeps clear of one ahead
 		}
 		if !clear {
 			return false
@@ -702,6 +775,15 @@ func (f *dmField) fliesClear(a *app, out []dmFlying, d dy.Danmaku, h *dmHeld, at
 	return true
 }
 
+const (
+	dmSpritePad        = 6   // DIPs around text for outline, drop shadow, and glyph overhang
+	dmBadgePad         = 8   // DIPs around a count pill for its drop shadow
+	dmMaxSprites       = 96  // upper bound on retained bullet-comment GPU canvases
+	dmMaxBadges        = 64  // upper bound on cached repeat-count badge canvases
+	dmPruneLaneLimit   = 512 // prune expired lane/group entries once map exceeds this size
+	dmPruneRepeatLimit = 256 // prune expired repeat entries once map exceeds this size
+)
+
 // dmShaped is a bullet comment's text shaped once to paint in every frame
 // that it flies, and the pictures of its emoji, in the order of its objects.
 type dmShaped struct {
@@ -709,9 +791,194 @@ type dmShaped struct {
 	outline  *ui.TextLayout // non-nil when stroke mode draws an outline pass
 	offsets  [][2]float32
 	outColor ui.Color
-	w        float32
+	w, h     float32
 	pics     []string
 	stroke   string
+}
+
+// dmSprite caches one bullet comment's pre-composited outline, shadow, text,
+// and emoji in a GPU canvas so each flying frame blits one textured quad.
+type dmSprite struct {
+	sh          *dmShaped
+	cv          *ui.Canvas
+	scale       float32
+	pxW, pxH    int
+	picsReady   []bool
+	picsMissing int
+	used        uint64
+	bakedNow    time.Time
+	bakedPass   uint32
+}
+
+type danmakuShapeCache struct {
+	items map[emojiKey]*dmShaped
+	order []emojiKey
+	next  int
+}
+
+func (c *danmakuShapeCache) put(key emojiKey, shape *dmShaped) {
+	const capacity = 512
+	if c.items == nil {
+		c.items = make(map[emojiKey]*dmShaped)
+	}
+	if _, ok := c.items[key]; !ok {
+		if len(c.order) < capacity {
+			c.order = append(c.order, key)
+		} else {
+			delete(c.items, c.order[c.next])
+			c.order[c.next] = key
+			c.next = (c.next + 1) % capacity
+		}
+	}
+	c.items[key] = shape
+}
+
+type dmSpriteCache struct {
+	m         map[*dmShaped]*dmSprite
+	scale     float32
+	seq       uint64
+	frameNow  time.Time
+	framePass uint32
+}
+
+func (c *dmSpriteCache) clear() {
+	c.m = nil
+}
+
+func (a *app) clearDanmakuCanvases() {
+	a.dmSprites.clear()
+	a.dmBadges = nil
+}
+
+func (a *app) beginDanmakuFrame(now time.Time) {
+	c := &a.dmSprites
+	switch {
+	case c.frameNow.IsZero():
+		c.frameNow = now
+		c.framePass = 0
+	case now.Equal(c.frameNow):
+		// Same-frame recovery repaint (e.g. after MyGo's glyph atlas MakeRoom):
+		// canvases baked in an earlier pass of this frame lack the glyphs the
+		// full atlas left out, so they must re-bake before present.
+		c.framePass++
+	default:
+		c.frameNow = now
+		c.framePass = 0
+	}
+}
+
+func painterScale(p *ui.Painter) float32 {
+	if s := p.Scale(); s > 0 {
+		return s
+	}
+	return 1
+}
+
+func paintScaled(cp *ui.Painter, scale float32, fn func()) {
+	if scale != 1 {
+		cp.Transform(ui.Scaling(scale, scale), 0, 0, fn)
+		return
+	}
+	fn()
+}
+
+func (a *app) danmakuSprite(p *ui.Painter, sh *dmShaped) *dmSprite {
+	scale := painterScale(p)
+	c := &a.dmSprites
+	if c.scale != scale {
+		c.m = nil
+		c.scale = scale
+	}
+	c.seq++
+	sp := c.m[sh]
+	stalePass := sp != nil && !c.frameNow.IsZero() && sp.bakedNow.Equal(c.frameNow) && sp.bakedPass < c.framePass
+	needBake := sp == nil || sp.sh != sh || sp.scale != scale || stalePass
+	if !needBake && sp.picsMissing > 0 {
+		for i, u := range sh.pics {
+			if i < len(sp.picsReady) && !sp.picsReady[i] && a.img.getSized(u, emojiEdge) != nil {
+				needBake = true
+				break
+			}
+		}
+	}
+	if !needBake {
+		sp.used = c.seq
+		return sp
+	}
+	dipW := float32(math.Ceil(float64(sh.w))) + 2*dmSpritePad
+	dipH := float32(math.Ceil(float64(sh.h))) + 2*dmSpritePad
+	pxW := max(1, int(math.Ceil(float64(dipW*scale))))
+	pxH := max(1, int(math.Ceil(float64(dipH*scale))))
+	var cv *ui.Canvas
+	if stalePass && sp.cv != nil && sp.pxW == pxW && sp.pxH == pxH {
+		cv = sp.cv
+	} else {
+		cv = ui.NewCanvas(pxW, pxH)
+	}
+	var ready []bool
+	missing := 0
+	if len(sh.pics) > 0 {
+		ready = make([]bool, len(sh.pics))
+	}
+	cv.Draw(p, func(cp *ui.Painter) {
+		paintScaled(cp, scale, func() {
+			cp.Transform(ui.Translation(dmSpritePad, dmSpritePad), 0, 0, func() {
+				if sh.outline != nil {
+					for _, off := range sh.offsets {
+						cp.TextLayout(sh.outline, off[0], off[1], sh.outColor)
+					}
+				}
+				cp.TextLayout(sh.l, 0, 0, white)
+				for i, o := range sh.l.Objects() {
+					if i < len(sh.pics) {
+						if bmp := a.img.getSized(sh.pics[i], emojiEdge); bmp != nil {
+							cp.Image(bmp, ui.Rect{X: o.Rect.X, Y: o.Rect.Y, W: o.Rect.W, H: o.Rect.H}, ui.Contain)
+							ready[i] = true
+						} else {
+							missing++
+						}
+					}
+				}
+			})
+		})
+	})
+	sp = &dmSprite{
+		sh:          sh,
+		cv:          cv,
+		scale:       scale,
+		pxW:         pxW,
+		pxH:         pxH,
+		picsReady:   ready,
+		picsMissing: missing,
+		used:        c.seq,
+		bakedNow:    c.frameNow,
+		bakedPass:   c.framePass,
+	}
+	if c.m == nil {
+		c.m = make(map[*dmShaped]*dmSprite, 32)
+	}
+	if len(c.m) >= dmMaxSprites {
+		c.evict()
+	}
+	c.m[sh] = sp
+	return sp
+}
+
+func (c *dmSpriteCache) evict() {
+	if len(c.m) == 0 {
+		return
+	}
+	used := make([]uint64, 0, len(c.m))
+	for _, sp := range c.m {
+		used = append(used, sp.used)
+	}
+	slices.Sort(used)
+	cutoff := used[len(used)/2]
+	for k, sp := range c.m {
+		if sp.used <= cutoff {
+			delete(c.m, k)
+		}
+	}
 }
 
 var (
@@ -734,11 +1001,11 @@ var (
 // Text and outline are always shaped at full opacity; st.Opacity is applied as
 // a composited group in danmakuLayer so semi-transparent white never grays out
 // over its own black outline.
-func (a *app) danmakuText(text string) dmShaped {
+func (a *app) danmakuText(text string) *dmShaped {
 	st := a.danmakuStyle()
 	key := emojiKey{text: text, size: st.Size, weight: st.Weight}
-	if e, ok := a.emojiCache[key]; ok && e.dm != nil && e.dm.stroke == st.Stroke {
-		return *e.dm
+	if shape := a.dmShapes.items[key]; shape != nil && shape.stroke == st.Stroke {
+		return shape
 	}
 	a.emojiSpans(text, st.Size, st.Weight)
 	e := a.emojiCache[key]
@@ -784,37 +1051,45 @@ func (a *app) danmakuText(text string) dmShaped {
 		pics:     make([]string, len(e.refs)),
 		stroke:   st.Stroke,
 	}
-	sh.w, _ = l.Size()
+	sh.w, sh.h = l.Size()
 	for i, r := range e.refs {
 		sh.pics[i] = r.url
 	}
-	e.dm = sh
-	a.emojiCache[key] = e
-	return *sh
+	a.dmShapes.put(key, sh)
+	return sh
 }
 
 // danmakuLayer paints over the video the bullet comments fly gives for the
 // layer's size and, while they move, where the pointer is over it, the one it
 // holds still on a dark pill. They move in repaint-only frames at the
-// display's native refresh rate, without building the view, using GPU
-// subpixel translation so glyphs and their outlines glide smoothly without
-// pixel-snap jitter.
+// display's native refresh rate: each comment is pre-composited into its own
+// cached GPU canvas (outline, shadow, text, emoji), so a frame blits one
+// textured quad per comment with GPU subpixel translation and direct opacity
+// tinting, keeping partial GPU dirty rects intact even below 100% opacity.
 //
 // fly gets late, how long ago the frame began while they move: the layer
 // paints up to a frame's length after that (9 ms measured at 144 Hz), so a
 // clock read in fly, set back by late, places each frame's comments at the
 // frame's own time and they move evenly, not by how late their layer painted.
+// During a pending seek, fly skips layout because the player clock can still
+// report the old position and fill the lanes that the seek just reset.
 func (a *app) danmakuLayer(c *ui.Context, key string, moving bool, fly func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration)) {
 	if a.dmOff {
+		a.clearDanmakuCanvases()
 		return
 	}
 	st := a.danmakuStyle()
+	var tint ui.Color
+	if st.Opacity < 0.999 {
+		tint = ui.RGBA(255, 255, 255, st.Opacity)
+	}
 	var canvas ui.Element
 	draw := func(p *ui.Painter, r ui.Rect) {
+		a.beginDanmakuFrame(p.Now())
 		var late time.Duration
 		var pt dmPointer
 		if moving {
-			late = time.Since(p.Now())
+			late = a.clockNow().Sub(p.Now())
 			pt.x, pt.y, pt.over = canvas.PointerPosition()
 		}
 		flying, next := fly(r.W, r.H, late, pt)
@@ -828,29 +1103,23 @@ func (a *app) danmakuLayer(c *ui.Context, key string, moving bool, fly func(w, h
 			if !moving {
 				x = float32(math.Round(float64(x)))
 			}
+			sp := a.danmakuSprite(p, sh)
+			dst := ui.Rect{
+				X: -dmSpritePad,
+				Y: -dmSpritePad,
+				W: float32(sp.pxW) / sp.scale,
+				H: float32(sp.pxH) / sp.scale,
+			}
+			src := ui.Rect{W: float32(sp.pxW), H: float32(sp.pxH)}
 			p.Transform(ui.Translation(x, y), 0, 0, func() {
 				if f.held {
-					_, th := sh.l.Size()
-					hl := ui.Rect{X: -7, Y: -3, W: a.danmakuWidth(f.d.Text, f.n) + 14, H: th + 6}
-					p.Fill(hl, ui.RGBA(0, 0, 0, 0.8), hl.H/2) // dark enough that those flying on under it do not show through
-					p.Stroke(hl, ui.RGBA(255, 255, 255, 0.6), hl.H/2, 1)
+					hl := ui.Rect{X: -7, Y: -3, W: a.danmakuWidth(f.d.Text, f.n) + 14, H: sh.h + 6}
+					p.Fill(hl, ui.RGBA(0, 0, 0, 0.8*st.Opacity), hl.H/2) // dark enough that those flying on under it do not show through
+					p.Stroke(hl, ui.RGBA(255, 255, 255, 0.6*st.Opacity), hl.H/2, 1)
 				}
-				if sh.outline != nil {
-					for _, off := range sh.offsets {
-						p.TextLayout(sh.outline, off[0], off[1], sh.outColor)
-					}
-				}
-				p.TextLayout(sh.l, 0, 0, white)
-				for i, o := range sh.l.Objects() {
-					if i < len(sh.pics) {
-						if bmp := a.img.getSized(sh.pics[i], emojiEdge); bmp != nil {
-							p.Image(bmp, ui.Rect{X: o.Rect.X, Y: o.Rect.Y, W: o.Rect.W, H: o.Rect.H}, ui.Contain)
-						}
-					}
-				}
+				p.ImageRegion(sp.cv.Bitmap(), src, dst, ui.ImageOptions{Tint: tint})
 				if f.n > 1 {
-					_, h := sh.l.Size()
-					a.danmakuBadge(f.n).paint(p, sh.w, h)
+					a.danmakuBadge(f.n).paint(p, sh.w, sh.h, tint, a.dmSprites.frameNow, a.dmSprites.framePass)
 				}
 			})
 		}
@@ -861,12 +1130,6 @@ func (a *app) danmakuLayer(c *ui.Context, key string, moving bool, fly func(w, h
 		case next >= 0:
 			p.After(next)
 		}
-	}
-	if st.Opacity < 0.999 {
-		ui.Box(c.Key(key)).Absolute().Top(0).Left(0).Right(0).Bottom(0).PassThrough().Opacity(st.Opacity).Children(func() {
-			canvas = ui.Box(c.Key(key + ":canvas")).Absolute().Top(0).Left(0).Right(0).Bottom(0).PassThrough().Draw(draw)
-		})
-		return
 	}
 	canvas = ui.Box(c.Key(key)).Absolute().Top(0).Left(0).Right(0).Bottom(0).PassThrough().Draw(draw)
 }
@@ -887,7 +1150,7 @@ func (a *app) danmakuSettingsButton(c *ui.Context, key string, open *bool, onOpe
 			ui.Row(c).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "弹幕设置").FontSize(13).FontWeight(700).TextColor(white).Grow(1)
 				if st != defaultDanmakuStyle {
-					r := ui.ButtonBase(c.Key(key+"-reset")).Height(22).PaddingX(7).Radius(6).Center().FocusRing(false).Label("重置弹幕设置")
+					r := ui.ButtonBase(c.Key(key + "-reset")).Height(22).PaddingX(7).Radius(6).Center().FocusRing(false).Label("重置弹幕设置")
 					if r.Hovered() {
 						r.Background(vid.hover)
 					}
@@ -934,7 +1197,7 @@ func (a *app) danmakuSettingsButton(c *ui.Context, key string, open *bool, onOpe
 				a.setDanmakuStyle(st)
 			})
 			ui.Text(c, "倍速播放时自动保持弹幕阅读速度").FontSize(11).TextColor(vid.faint)
-			ui.Row(c.Key(key+"-filter")).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Row(c.Key(key + "-filter")).Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "过滤").FontSize(11.5).FontWeight(600).TextColor(vid.muted).Grow(1)
 				if dmToggle(c, key+"-merge", "合并重复", "合并重复弹幕", !a.dmMergeOff).Clicked() {
 					a.dmMergeOff = !a.dmMergeOff
@@ -979,7 +1242,7 @@ func dmOptionButtons[T comparable](c *ui.Context, key, title string, choices []d
 	ui.Row(c).Gap(4).Children(func() {
 		for i, ch := range choices {
 			on := ch.val == cur
-			b := ui.ButtonBase(c.Key(key+":"+strconv.Itoa(i))).Grow(1).Height(26).Radius(6).Center().FocusRing(false).Label(title + "：" + ch.label)
+			b := ui.ButtonBase(c.Key(key + ":" + strconv.Itoa(i))).Grow(1).Height(26).Radius(6).Center().FocusRing(false).Label(title + "：" + ch.label)
 			switch {
 			case on:
 				b.Background(vid.accent)

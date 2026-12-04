@@ -5,8 +5,11 @@ package media
 import (
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"io"
+	"math"
+	"strings"
 	"structs"
 	"sync"
 	"sync/atomic"
@@ -21,6 +24,56 @@ import (
 // PreferH264 prefers H.264 HLS live variants compatible with system decoders.
 const PreferH264 = true
 
+// A live FLV's first playlist (flv_fmp4.go) starts at the newest keyframe
+// and holds 2 s: AVPlayer plays what it is given at once, then waits on
+// its next reload, which stalled it 0.4 to 0.5 s in 3 of 6 rooms at 1.2 s
+// and none at 2 s.
+const (
+	fragStartBack = 0    // ms
+	fragStartHold = 2000 // ms
+)
+
+// SupportsHEVCHardware reports whether VideoToolbox decodes HEVC in
+// hardware, as every Apple silicon Mac does.
+func SupportsHEVCHardware() bool { return hevcHardware() }
+
+// SupportsAV1Hardware reports whether VideoToolbox decodes AV1 in hardware,
+// as Macs from M3 on do. AVPlayer plays AV1 in fMP4 HLS there.
+func SupportsAV1Hardware() bool { return av1Hardware() }
+
+// SABRSupportsAV1 reports whether a YouTube SABR stream in AV1 plays: as
+// SupportsAV1Hardware, AVPlayer taking its tracks as they come.
+func SABRSupportsAV1() bool { return av1Hardware() }
+
+var (
+	hevcHardware = sync.OnceValue(func() bool { return vtHardwareDecodes("hvc1") })
+	av1Hardware  = sync.OnceValue(func() bool { return vtHardwareDecodes("av01") })
+)
+
+func vtHardwareDecodes(codec string) bool {
+	h, err := purego.Dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
+		return false
+	}
+	var supported func(codecType uint32) bool
+	purego.RegisterLibFunc(&supported, h, "VTIsHardwareDecodeSupported")
+	return supported(uint32(codec[0])<<24 | uint32(codec[1])<<16 | uint32(codec[2])<<8 | uint32(codec[3]))
+}
+
+// Buffering of on-demand video. A short one plays from the 3 s it has as soon
+// as it can, which a feed swiped every few seconds wants. A long or 4K one
+// plays from a longer buffer and waits for the network when AVPlayer judges
+// it should, rather than stall again every few seconds.
+const (
+	quickForwardBuffer = 3  // seconds
+	longForwardBuffer  = 30 // seconds, bounding the memory the buffer takes
+	longVOD            = 5 * time.Minute
+	largeVODPixels     = 2560 * 1440
+)
+
+// AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate
+const waitingToPlay = 1
+
 // Live plays HLS or an on-demand video with AVPlayer, which plays its
 // sound itself, and hands its pictures to ui.VideoPlayer as they come due:
 // both follow AVPlayer's clock, so they keep together.
@@ -32,10 +85,23 @@ type Live struct {
 	closed   bool
 	last     float64 // the host time of the last picture handed out
 	vod      bool
+	tuned    bool // the buffer suits the length and size, known once the item is ready
 	paused   bool
 	speed    float32
 	seekDone *atomic.Bool
 	frame    *image.RGBA
+
+	// Loudness levelling (loudness_darwin.go): the tap on a progressive
+	// stream's audio, or the leveler on the player's volume until it runs.
+	userVol     float64
+	normEnabled bool
+	meta        LoudnessMeta
+	leveler     *ScalarLeveler
+	hls         bool      // AVPlayer runs no tap on it
+	tap         *tapState // nil until the item is ready
+	tapDone     bool      // tap attached, or never will be
+	tapApplied  bool      // the volume last set counted the tap as levelling
+	lastObs     time.Time // when the leveler last observed a segment; zero before the first
 }
 
 var (
@@ -97,9 +163,24 @@ func OpenNativeWithOptions(ctx context.Context, url string, opts StreamOptions, 
 }
 
 func openStreamOptions(ctx context.Context, url string, opts StreamOptions, vod, pixels bool) (*Live, error) {
-	if len(opts.DecryptKey) == 0 && opts.Client == nil { // AVFoundation fetches it itself
-		return openStream(url, opts.Headers, vod, pixels)
+	if opts.SABR != nil && opts.SABR.Live {
+		vod = false // a broadcast's playlist grows from a few segments: AVPlayer must treat it as live
 	}
+	isHTTP := strings.HasPrefix(url, "http://") || strings.HasPrefix(url, "https://")
+	ext := urlExt(url, "")
+	// A live address with no extension or .ts may be an endless MPEG-TS,
+	// which AVPlayer cannot play and the proxy cuts into HLS (#30).
+	needsProxy := isHTTP && (ext == ".m3u8" || ext == ".mpd" || ext == ".mkv" || ext == ".webm" || isFLVURL(url) ||
+		!vod && (ext == "" || ext == ".ts"))
+	if len(opts.DecryptKey) == 0 && opts.Client == nil && opts.DASH == nil && opts.SABR == nil && !opts.FilterAds && !needsProxy { // AVFoundation fetches it itself
+		l, err := openStream(url, opts.Headers, vod, pixels)
+		if err == nil {
+			l.setLoudness(opts, ext == ".m3u8")
+		}
+		return l, err
+	}
+	probe := &segmentProbe{}
+	opts.onSegmentAudio = probe.feed
 	proxyURL, release, err := localProxy.registerOptions(ctx, url, opts, vod)
 	if err != nil {
 		return nil, err
@@ -110,6 +191,8 @@ func openStreamOptions(ctx context.Context, url string, opts StreamOptions, vod,
 		return nil, err
 	}
 	l.release = release
+	l.setLoudness(opts, urlExt(proxyURL, "") == ".m3u8")
+	probe.attach(l)
 	return l, nil
 }
 
@@ -119,7 +202,11 @@ func openStream(url string, headers map[string]string, vod, pixels bool) (*Live,
 	if err != nil {
 		return nil, err
 	}
-	return openAsset(asset, vod, pixels)
+	l, err := openAsset(asset, vod, pixels)
+	if err == nil {
+		l.hls = urlExt(url, "") == ".m3u8"
+	}
+	return l, err
 }
 
 func videoAsset(url string, headers map[string]string) (objc.ID, error) {
@@ -145,7 +232,7 @@ func videoAsset(url string, headers map[string]string) (objc.ID, error) {
 
 func openAsset(asset objc.ID, vod, pixels bool) (*Live, error) {
 	liveOnce.Do(liveInit)
-	l := &Live{vod: vod, speed: 1}
+	l := &Live{vod: vod, speed: 1, userVol: 1, leveler: NewScalarLeveler(LoudnessMeta{})}
 	l.item = objc.ID(clsPlayerItem).Send(sel("playerItemWithAsset:"), asset)
 	if pixels {
 		l.out = newPixelOutput()
@@ -163,7 +250,7 @@ func openAsset(asset objc.ID, vod, pixels bool) (*Live, error) {
 	l.player.Send(sel("setMuted:"), true)
 	if vod {
 		l.player.Send(sel("setAutomaticallyWaitsToMinimizeStalling:"), false)
-		l.item.Send(sel("setPreferredForwardBufferDuration:"), float64(3))
+		l.item.Send(sel("setPreferredForwardBufferDuration:"), float64(quickForwardBuffer))
 		l.player.Send(sel("play"))
 	} else {
 		// Start with the first decodable segment. AVPlayer still handles rebuffering.
@@ -218,6 +305,22 @@ func (l *Live) Position() time.Duration {
 	return 0
 }
 
+// Duration returns the total VOD duration reported by AVPlayerItem, or 0 when
+// unknown or playing a live stream.
+func (l *Live) Duration() time.Duration {
+	defer autorelease()()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.closed && l.vod && l.item != 0 {
+		if end := objc.Send[cmTime](l.item, sel("duration")); end.valid() && end.Flags&(4|8|16) == 0 {
+			if d := end.dur(); d > 0 {
+				return d
+			}
+		}
+	}
+	return 0
+}
+
 func (l *Live) Seeking() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -250,12 +353,112 @@ func (l *Live) SetMuted(m bool) {
 
 // SetVolume sets the stream's sound, from 0 to 1.
 func (l *Live) SetVolume(v float64) {
+	if math.IsNaN(v) {
+		return
+	}
 	defer autorelease()()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.userVol = clamp(v, 0, 1)
 	if !l.closed {
-		l.player.Send(sel("setVolume:"), float32(v))
+		l.applyVolumeLocked()
 	}
+}
+
+// SetLoudnessNorm turns loudness levelling on or off.
+func (l *Live) SetLoudnessNorm(enabled bool) {
+	defer autorelease()()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.normEnabled = enabled
+	if l.tap != nil {
+		l.tap.enabled.Store(enabled)
+	}
+	if !l.closed {
+		l.levelLocked()
+		l.applyVolumeLocked()
+	}
+}
+
+// SetLoudnessMeta adopts the stream's loudness learnt after it opened. A tap
+// already running starts from it the next time AVPlayer prepares it.
+func (l *Live) SetLoudnessMeta(meta LoudnessMeta) {
+	defer autorelease()()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.meta = meta
+	l.leveler.SetMeta(meta)
+	if l.tap != nil {
+		l.tap.meta.Store(&meta)
+	}
+	if !l.closed {
+		l.applyVolumeLocked()
+	}
+}
+
+// setLoudness takes opts' levelling for a Live just opened.
+func (l *Live) setLoudness(opts StreamOptions, hls bool) {
+	defer autorelease()()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.hls = hls
+	l.normEnabled = opts.LoudnessNorm
+	l.meta = opts.Loudness
+	l.leveler.Reset(opts.Loudness)
+	if l.normEnabled {
+		l.levelLocked()
+		l.applyVolumeLocked()
+	}
+}
+
+// applyVolumeLocked hands AVPlayer the user's volume, levelled by the
+// leveler unless the tap levels the audio itself.
+func (l *Live) applyVolumeLocked() {
+	l.tapApplied = l.tap != nil && l.tap.active.Load()
+	l.player.Send(sel("setVolume:"), float32(l.leveler.EffectiveVolume(l.userVol, l.normEnabled && !l.tapApplied)))
+}
+
+// levelLocked attaches the tap once the item is ready, and gives the user's
+// volume back to the player once the tap has audio.
+func (l *Live) levelLocked() {
+	if !l.normEnabled {
+		return
+	}
+	if !l.tapDone && !l.hls {
+		l.tap, l.tapDone = attachLoudnessTap(l.item, l.meta, l.normEnabled)
+	}
+	if l.tap != nil && l.tap.active.Load() != l.tapApplied {
+		l.applyVolumeLocked()
+	}
+}
+
+// observeSegmentAudio levels an HLS stream by the loudness of a segment the
+// proxy sampled, while nothing better is known.
+func (l *Live) observeSegmentAudio(data []byte, kind string) {
+	l.mu.Lock()
+	want := !l.closed && l.normEnabled && !l.meta.Valid && (l.tap == nil || !l.tap.active.Load())
+	l.mu.Unlock()
+	if !want {
+		return
+	}
+	lufs, ok := segmentLoudness(data, kind)
+	if !ok {
+		return
+	}
+	defer autorelease()()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed || l.meta.Valid {
+		return
+	}
+	now := time.Now()
+	if l.lastObs.IsZero() { // the first measurement replaces the headroom's guess
+		l.leveler.Reset(NewLoudnessMeta(lufs, 0))
+	} else {
+		l.leveler.ObserveLUFS(lufs, min(now.Sub(l.lastObs), 4*time.Second))
+	}
+	l.lastObs = now
+	l.applyVolumeLocked()
 }
 
 // Frame returns the picture due now, or no image when none is due yet.
@@ -293,7 +496,9 @@ func (l *Live) poll(deadline *time.Time) (ui.VideoFrame, error, bool) {
 	if l.closed {
 		return ui.VideoFrame{}, io.EOF, true
 	}
-	if objc.Send[int](l.item, sel("status")) == 2 { // failed
+	l.levelLocked()
+	status := objc.Send[int](l.item, sel("status"))
+	if status == 2 { // failed
 		return ui.VideoFrame{}, itemError(l.item), true
 	}
 	if l.seekDone != nil && l.seekDone.Load() {
@@ -305,8 +510,17 @@ func (l *Live) poll(deadline *time.Time) (ui.VideoFrame, error, bool) {
 	at := objc.Send[cmTime](l.player, sel("currentTime"))
 	if l.vod && !l.paused && l.seekDone == nil {
 		end := objc.Send[cmTime](l.item, sel("duration"))
-		if at.valid() && end.valid() && at.dur() >= end.dur() {
+		if at.valid() && end.valid() && end.dur() > 0 && at.dur() >= end.dur() {
 			return ui.VideoFrame{}, io.EOF, true
+		}
+		if status == 1 && !l.tuned {
+			l.tuneBufferLocked(end)
+		}
+		// A stall stops a quick-start video (rate 0, not waiting): start it
+		// again. A long one waiting for its buffer is left to wait.
+		if status == 1 && objc.Send[float32](l.player, sel("rate")) == 0 &&
+			objc.Send[int](l.player, sel("timeControlStatus")) != waitingToPlay {
+			l.player.Send(sel("setRate:"), l.speed)
 		}
 	}
 	if l.paused {
@@ -337,6 +551,21 @@ func (l *Live) poll(deadline *time.Time) (ui.VideoFrame, error, bool) {
 	return ui.VideoFrame{}, nil, false
 }
 
+// tuneBufferLocked gives a ready item that turns out long or 4K the longer
+// buffer, which AVPlayer then waits to fill when the network falls behind.
+func (l *Live) tuneBufferLocked(end cmTime) {
+	l.tuned = true
+	size := objc.Send[struct {
+		_    structs.HostLayout
+		W, H float64
+	}](l.item, sel("presentationSize"))
+	long := end.valid() && end.Flags&(4|8|16) == 0 && end.dur() >= longVOD
+	if long || size.W*size.H >= largeVODPixels {
+		l.item.Send(sel("setPreferredForwardBufferDuration:"), float64(longForwardBuffer))
+		l.player.Send(sel("setAutomaticallyWaitsToMinimizeStalling:"), true)
+	}
+}
+
 // WaitReady waits until the item can play and returns its picture size, for
 // streams opened without pixels.
 func (l *Live) WaitReady() (int, int, error) {
@@ -351,7 +580,20 @@ func (l *Live) WaitReady() (int, int, error) {
 // Player returns nil on macOS, where Live presents through AVPlayerLayer or
 // AVPlayerItemVideoOutput rather than mygo/ui/video.
 func (l *Live) Player() *ui.VideoPlayer { return nil }
-func (l *Live) Sync()                   {}
+func (l *Live) Sync() {
+	l.mu.Lock()
+	need := !l.closed && l.normEnabled && ((!l.tapDone && !l.hls) || (l.tap != nil && l.tap.active.Load() != l.tapApplied))
+	l.mu.Unlock()
+	if !need {
+		return
+	}
+	defer autorelease()()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.closed {
+		l.levelLocked()
+	}
+}
 
 // SetLoop does nothing: AVPlayer's video loops as its streamPlayer rewinds
 // it at the end.
@@ -364,6 +606,7 @@ func (l *Live) ready() (int, int, error) {
 	if l.closed {
 		return 0, 0, io.EOF
 	}
+	l.levelLocked()
 	switch objc.Send[int](l.item, sel("status")) {
 	case 2:
 		return 0, 0, itemError(l.item)
@@ -377,13 +620,55 @@ func (l *Live) ready() (int, int, error) {
 	return 0, 0, nil
 }
 
+func noCompatibleDisplayVideo(nserr objc.ID) bool {
+	// AVErrorNoCompatibleAlternatesForExternalDisplay.
+	return objc.Send[int](nserr, sel("code")) == -11868 &&
+		objc.Send[string](nserr.Send(sel("domain")), sel("UTF8String")) == "AVFoundationErrorDomain"
+}
+
 func itemError(item objc.ID) error {
 	if item != 0 {
 		if nserr := item.Send(sel("error")); nserr != 0 {
+			var parts []string
+			incompatibleDisplay := noCompatibleDisplayVideo(nserr)
 			if desc := nserr.Send(sel("localizedDescription")); desc != 0 {
 				if msg := objc.Send[string](desc, sel("UTF8String")); msg != "" {
-					return errors.New("media: " + msg)
+					parts = append(parts, msg)
 				}
+			}
+			if uiDict := nserr.Send(sel("userInfo")); uiDict != 0 {
+				if under := uiDict.Send(sel("objectForKey:"), nsString("NSUnderlyingError")); under != 0 {
+					incompatibleDisplay = incompatibleDisplay || noCompatibleDisplayVideo(under)
+					if uDesc := under.Send(sel("localizedDescription")); uDesc != 0 {
+						if uMsg := objc.Send[string](uDesc, sel("UTF8String")); uMsg != "" && (len(parts) == 0 || uMsg != parts[0]) {
+							parts = append(parts, uMsg)
+						}
+					}
+				}
+			}
+			if elog := item.Send(sel("errorLog")); elog != 0 {
+				if evs := elog.Send(sel("events")); evs != 0 {
+					if last := evs.Send(sel("lastObject")); last != 0 {
+						if cmt := last.Send(sel("errorComment")); cmt != 0 {
+							if s := objc.Send[string](cmt, sel("UTF8String")); s != "" {
+								parts = append(parts, s)
+							}
+						}
+					}
+				}
+			}
+			if len(parts) > 0 {
+				msg := parts[0]
+				for _, p := range parts[1:] {
+					msg += " (" + p + ")"
+				}
+				if incompatibleDisplay {
+					return fmt.Errorf("%w: %s", ErrNoCompatibleDisplayVideo, msg)
+				}
+				return errors.New("media: " + msg)
+			}
+			if incompatibleDisplay {
+				return ErrNoCompatibleDisplayVideo
 			}
 		}
 	}
@@ -411,6 +696,10 @@ func (l *Live) Close() error {
 	rel := l.release
 	l.release = nil
 	l.player.Send(sel("pause"))
+	if l.tap != nil {
+		l.tap.enabled.Store(false)
+		l.item.Send(sel("setAudioMix:"), objc.ID(0))
+	}
 	l.item.Send(sel("cancelPendingSeeks"))
 	l.item.Send(sel("asset")).Send(sel("cancelLoading"))
 	l.item.Send(sel("removeOutput:"), l.out)

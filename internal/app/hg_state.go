@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/hg"
+	"douyin/internal/hub"
 	"douyin/internal/media"
 )
 
@@ -24,6 +25,7 @@ const (
 	hgRootFilter
 	hgRootNew
 	hgRootTrack
+	hgRootFeed // 刷剧 (hg_feed.go)
 )
 
 func (r hgRootKind) title() string {
@@ -40,6 +42,8 @@ func (r hgRootKind) title() string {
 		return "上新"
 	case hgRootTrack:
 		return "追剧"
+	case hgRootFeed:
+		return "刷剧"
 	default:
 		return "引力场"
 	}
@@ -60,13 +64,13 @@ var (
 	hgDiscoverChannels = []string{"推荐", "真人剧", "漫剧"}
 	hgSearchFilters    = []struct {
 		label string
-		value string
+		value hg.SearchFilter
 	}{
-		{label: "全部", value: ""},
-		{label: "真人剧", value: "真人剧"},
-		{label: "漫剧", value: "漫剧"},
-		{label: "AI剧", value: "AI剧"},
-		{label: "影视剧", value: "影视剧"},
+		{label: "全部", value: hg.SearchAll},
+		{label: "真人剧", value: hg.SearchShortPlay},
+		{label: "漫剧", value: hg.SearchComic},
+		{label: "AI剧", value: hg.SearchAIComic},
+		{label: "影视剧", value: hg.SearchFilm},
 	}
 )
 
@@ -136,15 +140,24 @@ func (l *hgSeriesList) appendUnique(items []hg.Series) int {
 	return added
 }
 
+type hgSearchState struct {
+	query   string
+	filter  hg.SearchFilter
+	results map[hg.SearchFilter]*hgSeriesList
+	ctx     context.Context
+	cancel  context.CancelFunc
+}
+
+func (s *hgSearchState) active() *hgSeriesList {
+	return s.results[s.filter]
+}
+
 // hgPage represents a pushed MyHongguo sub-page on top of the active root.
 type hgPage struct {
 	kind  hgPageKind
 	title string
 
-	// hgPageSearch
-	query        string
-	searchFilter string
-	results      *hgSeriesList
+	search *hgSearchState // hgPageSearch
 
 	// hgPageDetail
 	seriesID       string
@@ -197,6 +210,13 @@ type hgApp struct {
 	discChannel string
 	discPages   map[string]*hgSeriesList
 
+	// 刷剧 (hg_feed.go)
+	feed     []hg.Series
+	feedIdx  int
+	feedSeen map[string]bool
+	feedNav  time.Time  // the last move to another drama
+	feedFrom hgRootKind // where Back from 刷剧 goes
+
 	// Rank
 	rankContent  string
 	rankBoard    string
@@ -226,12 +246,22 @@ type hgApp struct {
 	newDays   []hg.NewReleaseDay
 	newResult *hgSeriesList
 
-	// Track (favorites & watch history)
-	trackTab  int // 0 = 我的追剧, 1 = 最近观看
-	trackList ui.ListState
+	// Track (favorites, watch history & reservations)
+	trackTab    int  // 0 = 我的追剧, 1 = 最近观看, 2 = 我的预约
+	trackPicked bool // the user tapped a tab; until then an empty 我的追剧 yields to 最近观看
+	trackList   ui.ListState
+	trackRev    uint64
+	resRev      uint64
+	trackCache  hgTrackCache
 
-	// Search & suggest
-	query        string
+	// Reservations of series to come, and the check whether they are out.
+	res          *hg.ReservationStore
+	resChecking  bool
+	resCheckedAt time.Time
+	resErr       string
+	resList      ui.ListState
+
+	// Search & suggest (the box's text is the app's one a.query)
 	searchBox    ui.Handle
 	hot          hg.HotSearch
 	hotLoaded    bool
@@ -249,6 +279,9 @@ type hgApp struct {
 
 	// Active episode player controller (PR-5).
 	player *hgPlayer
+
+	// Signed-in Hongguo account and its cloud data (hg_sync.go).
+	auth hgAuth
 }
 
 func newHGApp(cfg hg.Config) *hgApp {
@@ -256,6 +289,7 @@ func newHGApp(cfg hg.Config) *hgApp {
 		cfg:            cfg,
 		discChannel:    hgDiscoverChannels[0],
 		discPages:      map[string]*hgSeriesList{},
+		feedSeen:       map[string]bool{},
 		rankSeen:       map[string]bool{},
 		filterSelected: map[string]string{},
 		filterResult:   newHGSeriesList(),
@@ -332,12 +366,19 @@ func (p *hgPage) closePrefetch() {
 }
 
 func (h *hgApp) closeStackPrefetch() {
-	if h == nil {
-		return
-	}
 	for _, p := range h.stack {
 		p.closePrefetch()
 	}
+}
+
+func (h *hgApp) discardStack() {
+	h.closeStackPrefetch()
+	for _, p := range h.stack {
+		if p.search != nil {
+			p.search.cancel()
+		}
+	}
+	h.stack = nil
 }
 
 func (h *hgApp) saveDetailCache(p *hgPage) {
@@ -390,14 +431,17 @@ func (a *app) hgPop() {
 	}
 	last.closePrefetch()
 	last.gen++
-	if last.results != nil {
-		last.results.gen++
+	if last.search != nil {
+		last.search.cancel()
 	}
 	if last.works != nil {
 		last.works.gen++
 	}
 	a.hg.stack[len(a.hg.stack)-1] = nil
 	a.hg.stack = a.hg.stack[:len(a.hg.stack)-1]
+	if a.hg.root == hgRootFeed && len(a.hg.stack) == 0 {
+		a.hg.root = a.hg.feedFrom
+	}
 }
 
 func (a *app) hgSelectRoot(r hgRootKind) {
@@ -405,16 +449,24 @@ func (a *app) hgSelectRoot(r hgRootKind) {
 	if h.player != nil {
 		a.hgStopPlayer()
 	}
+	if r == hgRootFeed {
+		if h.root == hgRootFeed {
+			h.feedIdx = len(h.feed) // 刷剧 again: another drama
+		} else {
+			h.feedFrom = h.root
+		}
+	}
 	if h.root != r {
-		h.closeStackPrefetch()
+		h.discardStack()
 		h.root = r
-		h.stack = nil
 		a.hgEnsureRootLoaded()
+		if r == hgRootTrack {
+			a.hgRefreshCloud()
+		}
 		return
 	}
 	if len(h.stack) > 0 {
-		h.closeStackPrefetch()
-		h.stack = nil
+		h.discardStack()
 		a.hgEnsureRootLoaded()
 		return
 	}
@@ -429,6 +481,7 @@ func (a *app) hgEnsureActiveLoaded() {
 	if a.hg == nil {
 		return
 	}
+	a.hgCheckAuth()
 	a.hgLoadHotSearch()
 	if top := a.hg.top(); top != nil {
 		if top.kind == hgPagePlayer {
@@ -468,6 +521,8 @@ func (a *app) hgEnsureRootLoaded() {
 		}
 	case hgRootTrack:
 		// Local HistoryStore; read directly on render.
+	case hgRootFeed:
+		a.hgFeedEnsure()
 	}
 }
 
@@ -493,6 +548,7 @@ func (a *app) hgRefreshRoot() {
 		a.hgLoadNewReleases(true)
 	case hgRootTrack:
 		h.trackList = ui.ListState{}
+		a.hgRefreshCloud()
 	}
 }
 
@@ -504,8 +560,8 @@ func (a *app) hgRetryIfErrored() {
 	if p := h.top(); p != nil {
 		switch p.kind {
 		case hgPageSearch:
-			if p.results != nil && p.results.err.Kind != hg.ErrKindNone {
-				a.hgLoadSearch(p, len(p.results.items) == 0)
+			if p.search.active().err.Kind != hg.ErrKindNone {
+				a.hgLoadSearch(p)
 			}
 		case hgPageDetail:
 			if p.err.Kind != hg.ErrKindNone || p.epErr.Kind != hg.ErrKindNone {
@@ -544,6 +600,12 @@ func (a *app) hgRetryIfErrored() {
 		if h.newResult.err.Kind != hg.ErrKindNone {
 			a.hgLoadNewReleases(len(h.newResult.items) == 0)
 		}
+	case hgRootFeed:
+		for _, ch := range hgDiscoverChannels {
+			if l := h.discoverList(ch); l.err.Kind != hg.ErrKindNone {
+				a.hgLoadDiscover(ch, len(l.items) == 0)
+			}
+		}
 	}
 }
 
@@ -564,7 +626,7 @@ func (a *app) hgSelectDiscoverChannel(ch string) {
 }
 
 func (a *app) hgPrefetchDiscoverCovers(h *hgApp, channel string) {
-	if h == nil || h.img == nil {
+	if a.mode != modeHongguo || h == nil || h.img == nil {
 		return
 	}
 	l := h.discoverList(channel)
@@ -662,7 +724,7 @@ func (a *app) hgSuggest() {
 		return
 	}
 	h.sugSeq++
-	seq, q := h.sugSeq, strings.TrimSpace(h.query)
+	seq, q := h.sugSeq, strings.TrimSpace(a.query)
 	if q == "" {
 		h.sugs, h.sugFor = nil, ""
 		return
@@ -704,64 +766,66 @@ func (a *app) hgSearch(query string) {
 	if q == "" {
 		return
 	}
+	if a.hub != nil {
+		a.hub.RecordSearch(q, hub.Hongguo)
+	}
 	h := a.ensureHG()
-	h.query = q
-	if top := h.top(); top != nil && top.kind == hgPageSearch {
-		if top.query == q {
-			a.hgLoadSearch(top, true)
-			return
+	a.query = q
+	p := h.top()
+	if p == nil || p.search == nil {
+		p = &hgPage{kind: hgPageSearch}
+		h.stack = append(h.stack, p)
+	} else if p.search.query == q {
+		l := p.search.active()
+		if !l.loaded || l.err.Kind != hg.ErrKindNone {
+			a.hgLoadSearch(p)
 		}
-		top.query = q
-		top.title = "搜索：" + q
-		top.searchFilter = ""
-		a.hgLoadSearch(top, true)
 		return
+	} else {
+		p.search.cancel()
 	}
-	p := &hgPage{
-		kind:    hgPageSearch,
-		title:   "搜索：" + q,
+	ctx, cancel := context.WithCancel(context.Background())
+	p.title = "搜索：" + q
+	p.search = &hgSearchState{
 		query:   q,
-		results: newHGSeriesList(),
+		results: map[hg.SearchFilter]*hgSeriesList{hg.SearchAll: newHGSeriesList()},
+		ctx:     ctx,
+		cancel:  cancel,
 	}
-	h.stack = append(h.stack, p)
-	a.hgLoadSearch(p, true)
+	a.hgLoadSearch(p)
 }
 
-func (a *app) hgSetSearchFilter(p *hgPage, filter string) {
-	if p == nil || p.kind != hgPageSearch {
+func (a *app) hgSetSearchFilter(p *hgPage, filter hg.SearchFilter) {
+	s := p.search
+	if s.filter == filter {
 		return
 	}
-	if p.searchFilter == filter {
-		return
+	s.filter = filter
+	if s.active() == nil {
+		s.results[filter] = newHGSeriesList()
+		a.hgLoadSearch(p)
 	}
-	p.searchFilter = filter
-	a.hgLoadSearch(p, true)
 }
 
-func (a *app) hgLoadSearch(p *hgPage, reset bool) {
+func (a *app) hgLoadSearch(p *hgPage) {
 	h := a.hg
-	if h == nil || h.svc == nil || p == nil || p.results == nil {
+	if h == nil || h.svc == nil || h.top() != p {
 		return
 	}
-	l := p.results
-	if reset {
-		l.reset()
-	} else if l.loading || (!l.hasMore && l.loaded) {
+	s := p.search
+	l := s.active()
+	if l.loading || (l.loaded && !l.hasMore) {
 		return
 	}
 	l.loading = true
 	l.err = hg.ErrorInfo{}
-	var filters []string
-	if p.searchFilter != "" {
-		filters = []string{p.searchFilter}
-	}
-	gen, q, cursor, svc := l.gen, p.query, l.cursor, h.svc
+	filter, cursor, svc := s.filter, l.cursor, h.svc
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), hgRequestTimeout)
-		page, err := svc.Search(ctx, q, cursor, filters)
-		cancel()
+		ctx, cancel := context.WithTimeout(s.ctx, hgRequestTimeout)
+		defer cancel()
+		page, err := svc.Search(ctx, s.query, cursor, filter)
 		a.post(func() {
-			if l.gen != gen {
+			if a.hg != h || s.ctx.Err() != nil {
 				return
 			}
 			l.loading = false
@@ -770,11 +834,12 @@ func (a *app) hgLoadSearch(p *hgPage, reset bool) {
 				return
 			}
 			l.loaded = true
-			l.err = hg.ErrorInfo{}
 			l.appendUnique(page.Items)
-			nextCursor := page.Cursor
-			l.hasMore = page.HasMore && nextCursor != "" && nextCursor != cursor
-			l.cursor = nextCursor
+			l.hasMore = page.HasMore && page.Cursor != "" && page.Cursor != cursor
+			l.cursor = page.Cursor
+			if cursor == "" && l.hasMore && a.mode == modeHongguo && h.top() == p && s.filter == filter {
+				a.hgLoadSearch(p)
+			}
 		})
 	}()
 }
@@ -1094,6 +1159,7 @@ func (a *app) hgOpenDetail(seed hg.Series) {
 		return
 	}
 	h := a.ensureHG()
+	a.hgSeenRelease(seed.ID)
 	title := seed.Title
 	if title == "" {
 		title = "剧集详情"
@@ -1114,7 +1180,7 @@ func (a *app) hgOpenDetail(seed hg.Series) {
 			p.episodes = slices.Clone(cached.episodes)
 			p.epLoaded = true
 			if h.hist != nil {
-				if entry, ok := h.hist.Get(seed.ID); ok {
+				if entry, ok := hgMergedProgress(h, seed.ID); ok {
 					p.epGroup = hgResumeEpisodeIndex(p.episodes, entry) / hgEpisodeGroupSize
 				}
 			}
@@ -1172,7 +1238,7 @@ func (a *app) hgPrefetchDetailTargetEpisode(p *hgPage) {
 	}
 	idx := 0
 	if h.hist != nil && p.seriesID != "" {
-		if entry, ok := h.hist.Get(p.seriesID); ok {
+		if entry, ok := hgMergedProgress(h, p.seriesID); ok {
 			idx = hgResumeEpisodeIndex(p.episodes, entry)
 		}
 	}
@@ -1200,7 +1266,7 @@ func (a *app) hgPrefetchDetailTargetEpisode(p *hgPage) {
 			warm    *media.WarmVideo
 		)
 		if err == nil && prewarm {
-			warmURL, warm = hgStartPrewarm(pb, quality)
+			warmURL, warm = hgStartPrewarm(pb, quality, svc.MediaClient())
 		}
 		a.post(func() {
 			if a.hg != h || p.prefetchGen != gen || p.prefetchEpID != epID {
@@ -1261,7 +1327,7 @@ func (a *app) hgFetchDetailEpisodes(p *hgPage, gen int, id string) {
 				p.series.ReleaseStatus = hg.ReleaseUpcoming
 			}
 			if h.hist != nil {
-				if entry, ok := h.hist.Get(id); ok {
+				if entry, ok := hgMergedProgress(h, id); ok {
 					idx := hgResumeEpisodeIndex(eps, entry)
 					p.epGroup = idx / hgEpisodeGroupSize
 				}
@@ -1441,21 +1507,38 @@ func hgResumeEpisodeIndex(episodes []hg.Episode, entry hg.WatchEntry) int {
 	return 0
 }
 
+// hgIsFavorited tells whether seriesID is in 追剧: on this device or on the
+// signed-in account's shelf.
+func hgIsFavorited(h *hgApp, seriesID string) bool {
+	if h == nil || seriesID == "" {
+		return false
+	}
+	if h.hist != nil && h.hist.IsFavorited(seriesID) {
+		return true
+	}
+	return h.auth.signedIn && slices.ContainsFunc(h.auth.favs, func(f hg.CloudFavorite) bool { return f.Series.ID == seriesID })
+}
+
 func (a *app) hgToggleFavorite(series hg.Series) {
+	a.hgSetFavorite(series, !hgIsFavorited(a.ensureHG(), series.ID))
+}
+
+// hgSetFavorite puts series in 追剧 or takes it out, on this device and on
+// the signed-in account.
+func (a *app) hgSetFavorite(series hg.Series, on bool) {
 	h := a.ensureHG()
 	if h.hist == nil || series.ID == "" {
 		return
 	}
-	fav, err := h.hist.ToggleFavorite(series)
-	if err != nil {
-		a.toast = "追剧操作失败：" + err.Error()
-		return
+	if h.hist.IsFavorited(series.ID) != on {
+		h.trackRev++
+		if _, err := h.hist.ToggleFavorite(series); err != nil {
+			a.toast = "追剧操作失败：" + err.Error()
+			return
+		}
 	}
-	if fav {
-		a.toast = "已加入追剧"
-	} else {
-		a.toast = "已取消追剧"
-	}
+	a.toast = onOff(on, "已加入追剧", "已取消追剧")
+	a.hgSyncFavorite(series, on)
 }
 
 func (a *app) hgRemoveHistory(seriesID string) {
@@ -1463,6 +1546,7 @@ func (a *app) hgRemoveHistory(seriesID string) {
 	if h.hist == nil || seriesID == "" {
 		return
 	}
+	h.trackRev++
 	if err := h.hist.RemoveHistory(seriesID); err != nil {
 		a.toast = "删除观看记录失败：" + err.Error()
 		return
@@ -1565,7 +1649,7 @@ func (a *app) hgLoadPersonWorks(p *hgPage, reset bool) {
 		if uid != "" {
 			page, err = svc.PersonWorks(ctx, uid, cursor)
 		} else {
-			page, err = svc.Search(ctx, name, cursor, nil)
+			page, err = svc.Search(ctx, name, cursor, hg.SearchAll)
 		}
 		cancel()
 		a.post(func() {

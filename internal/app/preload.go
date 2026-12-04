@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"douyin/internal/dy"
 	"douyin/internal/media"
 )
 
@@ -31,12 +32,21 @@ func (n *nextVideo) close() {
 }
 
 func (a *app) preloadNextVideo(p *page) {
-	if a.win == nil || a.paused || !p.plays() || p.idx+1 >= len(p.list) {
+	if a.paused || !p.plays() || p.idx+1 >= len(p.list) {
 		a.preload.close()
 		return
 	}
 	current, next := p.list[p.idx], p.list[p.idx+1]
-	if current.v.Live != nil || current.vp == nil || current.vp.Err() != nil || next.v.Live != nil || next.vp != nil {
+	if current.v.Live != nil || !current.opened() || current.vp != nil && current.vp.Err() != nil || next.v.Live != nil || next.opened() {
+		a.preload.close()
+		return
+	}
+	if ps := next.photos(); len(ps) > 0 { // a 图文 post has no stream: its first picture
+		a.preload.close()
+		a.photo(ps[0])
+		return
+	}
+	if a.win == nil { // no player to warm a stream for
 		a.preload.close()
 		return
 	}
@@ -46,6 +56,14 @@ func (a *app) preloadNextVideo(p *page) {
 	}
 	a.preload.close()
 	if strings.HasPrefix(url, "https://") || strings.HasPrefix(url, "http://") {
-		a.preload = nextVideo{slot: next, url: url, asset: media.PreloadStream(context.Background(), url, a.videoOptions(next.v))}
+		a.preload = nextVideo{slot: next, url: url, asset: media.PreloadStream(context.Background(), url, a.vodOptions(next.v))}
 	}
+}
+
+// vodOptions is videoOptions with the loudness v was measured at and 音量均衡.
+func (a *app) vodOptions(v dy.Video) media.StreamOptions {
+	opts := a.videoOptions(v)
+	opts.SplitMP4Audio = a.mode == modeDouyin && v.Live == nil && !v.IsAlbum()
+	opts.Loudness, opts.LoudnessNorm = v.Loudness, loudnessNormNow.Load()
+	return opts
 }

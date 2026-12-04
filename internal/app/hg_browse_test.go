@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"net/http"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -18,7 +19,7 @@ type stubHGService struct {
 	mu sync.Mutex
 
 	discoverFn    func(ctx context.Context, channel, cursor string) (hg.Page[hg.Series], error)
-	searchFn      func(ctx context.Context, query, cursor string, filters []string) (hg.Page[hg.Series], error)
+	searchFn      func(ctx context.Context, query, cursor string, filter hg.SearchFilter) (hg.Page[hg.Series], error)
 	suggestFn     func(ctx context.Context, prefix string) ([]string, error)
 	hotSearchFn   func(ctx context.Context) (hg.HotSearch, error)
 	shortRankFn   func(ctx context.Context, content, board, cursor string) (hg.ShortRankPage, error)
@@ -26,9 +27,11 @@ type stubHGService struct {
 	filterFn      func(ctx context.Context, genre string, selected map[string]string, cursor string) (hg.Page[hg.Series], error)
 	newReleasesFn func(ctx context.Context, date, cursor string) (hg.NewReleasePage, error)
 	getSeriesFn   func(ctx context.Context, seriesID string) (hg.Series, error)
+	batchFn       func(ctx context.Context, seriesIDs []string) ([]hg.Series, error)
 	episodesFn    func(ctx context.Context, seriesID string) ([]hg.Episode, error)
 	seasonsFn     func(ctx context.Context, seriesID string) ([]hg.Season, error)
 	recommendFn   func(ctx context.Context, seriesID string) ([]hg.Series, error)
+
 	personFn         func(ctx context.Context, userID string) (hg.Person, error)
 	personWorksFn    func(ctx context.Context, userID, cursor string) (hg.Page[hg.Series], error)
 	epCommentsFn     func(ctx context.Context, seriesID, episodeID, cursor string) (hg.CommentPage, error)
@@ -36,12 +39,13 @@ type stubHGService struct {
 	seriesCommentsFn func(ctx context.Context, seriesID, cursor string) (hg.CommentPage, error)
 	seriesRepliesFn  func(ctx context.Context, seriesID, commentID, cursor string) (hg.CommentPage, error)
 	resetFn          func(ctx context.Context) error
+	mediaClient      *http.Client
 
 	discoverCalls []string
 	hotCalls      int
 	searchCalls   []struct {
-		query   string
-		filters []string
+		query, cursor string
+		filter        hg.SearchFilter
 	}
 }
 
@@ -56,16 +60,16 @@ func (s *stubHGService) Discover(ctx context.Context, channel, cursor string) (h
 	return hg.Page[hg.Series]{}, nil
 }
 
-func (s *stubHGService) Search(ctx context.Context, query, cursor string, filters []string) (hg.Page[hg.Series], error) {
+func (s *stubHGService) Search(ctx context.Context, query, cursor string, filter hg.SearchFilter) (hg.Page[hg.Series], error) {
 	s.mu.Lock()
 	s.searchCalls = append(s.searchCalls, struct {
-		query   string
-		filters []string
-	}{query: query, filters: slices.Clone(filters)})
+		query, cursor string
+		filter        hg.SearchFilter
+	}{query, cursor, filter})
 	fn := s.searchFn
 	s.mu.Unlock()
 	if fn != nil {
-		return fn(ctx, query, cursor, filters)
+		return fn(ctx, query, cursor, filter)
 	}
 	return hg.Page[hg.Series]{}, nil
 }
@@ -139,6 +143,16 @@ func (s *stubHGService) GetSeries(ctx context.Context, seriesID string) (hg.Seri
 		return fn(ctx, seriesID)
 	}
 	return hg.Series{ID: seriesID}, nil
+}
+
+func (s *stubHGService) GetSeriesBatch(ctx context.Context, seriesIDs []string) ([]hg.Series, error) {
+	s.mu.Lock()
+	fn := s.batchFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, seriesIDs)
+	}
+	return nil, nil
 }
 
 func (s *stubHGService) ListEpisodes(ctx context.Context, seriesID string) ([]hg.Episode, error) {
@@ -250,6 +264,7 @@ func (s *stubHGService) ResetDevice(ctx context.Context) error {
 }
 
 func (s *stubHGService) Image(context.Context, string) ([]byte, error) { return nil, nil }
+func (s *stubHGService) MediaClient() *http.Client                     { return s.mediaClient }
 func (s *stubHGService) Reconfigure(hg.Config) error                   { return nil }
 
 func newHGTestApp(t *testing.T, svc hg.Service) (*app, *ui.Tester) {
@@ -269,12 +284,13 @@ func newHGTestApp(t *testing.T, svc hg.Service) (*app, *ui.Tester) {
 
 func waitUntil(t *testing.T, a *app, tt *ui.Tester, desc string, cond func() bool) {
 	t.Helper()
-	deadline := time.After(3 * time.Second)
+	deadline := time.After(5 * time.Second)
 	for !cond() {
 		select {
 		case fn := <-a.posted:
 			fn()
 			tt.Frame()
+		case <-time.After(5 * time.Millisecond):
 		case <-deadline:
 			t.Fatalf("timed out waiting for %s; texts=%q", desc, tt.Texts())
 		}
@@ -282,6 +298,7 @@ func waitUntil(t *testing.T, a *app, tt *ui.Tester, desc string, cond func() boo
 }
 
 func TestHGLazyDiscoverHotSearchAndThemes(t *testing.T) {
+	t.Parallel()
 	svc := &stubHGService{
 		discoverFn: func(_ context.Context, channel, cursor string) (hg.Page[hg.Series], error) {
 			return hg.Page[hg.Series]{
@@ -338,6 +355,7 @@ func TestHGLazyDiscoverHotSearchAndThemes(t *testing.T) {
 }
 
 func TestHGDiscoverChannelCacheAndDeduplication(t *testing.T) {
+	t.Parallel()
 	svc := &stubHGService{
 		discoverFn: func(_ context.Context, channel, cursor string) (hg.Page[hg.Series], error) {
 			switch channel {
@@ -418,6 +436,7 @@ func TestHGDiscoverChannelCacheAndDeduplication(t *testing.T) {
 }
 
 func TestHGRankBoardSwitchSeriesAndActorNavigation(t *testing.T) {
+	t.Parallel()
 	svc := &stubHGService{
 		shortRankFn: func(_ context.Context, content, board, cursor string) (hg.ShortRankPage, error) {
 			contents := []hg.RankContent{
@@ -535,6 +554,7 @@ func TestHGRankBoardSwitchSeriesAndActorNavigation(t *testing.T) {
 }
 
 func TestHGFilterPanelReloadAndDropStaleGen(t *testing.T) {
+	t.Parallel()
 	releaseFirst := make(chan struct{})
 	firstEntered := make(chan struct{})
 
@@ -618,19 +638,23 @@ func TestHGFilterPanelReloadAndDropStaleGen(t *testing.T) {
 }
 
 func TestHGSearchSuggestFilterAndEscape(t *testing.T) {
+	t.Parallel()
+	secondPage := make(chan struct{}, 1)
+	t.Cleanup(func() { close(secondPage) })
 	svc := &stubHGService{
 		suggestFn: func(_ context.Context, prefix string) ([]string, error) {
 			return []string{prefix + "总裁", prefix + "战神"}, nil
 		},
-		searchFn: func(_ context.Context, query, cursor string, filters []string) (hg.Page[hg.Series], error) {
-			if len(filters) == 1 && filters[0] == "漫剧" {
-				return hg.Page[hg.Series]{
-					Items: []hg.Series{{ID: "sm1", Title: "霸总漫剧版"}},
-				}, nil
+		searchFn: func(_ context.Context, query, cursor string, filter hg.SearchFilter) (hg.Page[hg.Series], error) {
+			if filter == hg.SearchComic {
+				return hg.Page[hg.Series]{Items: []hg.Series{{ID: "sm1", Title: "霸总漫剧版"}}}, nil
 			}
-			return hg.Page[hg.Series]{
-				Items: []hg.Series{{ID: "sa1", Title: "霸总真人版"}},
-			}, nil
+			first := hg.Series{ID: "sa1", Title: "霸总真人版"}
+			if cursor == "next" {
+				<-secondPage
+				return hg.Page[hg.Series]{Items: []hg.Series{first, {ID: "sa2", Title: "霸总第二页"}}}, nil
+			}
+			return hg.Page[hg.Series]{Items: []hg.Series{first}, HasMore: true, Cursor: "next"}, nil
 		},
 	}
 
@@ -655,25 +679,44 @@ func TestHGSearchSuggestFilterAndEscape(t *testing.T) {
 	// Submit search via Enter -> pushes hgPageSearch.
 	tt.Key(0, ui.KeyEnter)
 	tt.Frame()
-	waitUntil(t, a, tt, "search results loaded", func() bool {
-		top := a.hg.top()
-		return top != nil && top.kind == hgPageSearch && top.results.loaded
+	waitUntil(t, a, tt, "second search page requested", func() bool {
+		svc.mu.Lock()
+		defer svc.mu.Unlock()
+		return len(svc.searchCalls) == 2
 	})
-	if !tt.HasText("霸总真人版") {
-		t.Fatalf("expected search result 霸总真人版: %q", tt.Texts())
+	if !tt.HasText("霸总真人版") || tt.HasText("霸总第二页") {
+		t.Fatalf("first page should display while the second is pending: %q", tt.Texts())
 	}
+	secondPage <- struct{}{}
+	waitUntil(t, a, tt, "second search page appended without scrolling", func() bool {
+		return tt.HasText("霸总第二页")
+	})
 
-	// Toggle search filter chip to 漫剧 -> reloads with filters=["漫剧"].
+	// The filter has its own results and cursor.
 	if err := tt.Click("漫剧"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
 	waitUntil(t, a, tt, "filtered search loaded", func() bool {
 		top := a.hg.top()
-		return top != nil && top.searchFilter == "漫剧" && top.results.loaded && !top.results.loading
+		return top != nil && top.search.filter == hg.SearchComic && top.search.active().loaded
 	})
 	if !tt.HasText("霸总漫剧版") {
 		t.Fatalf("expected filtered search result 霸总漫剧版: %q", tt.Texts())
+	}
+
+	if err := tt.Click("全部"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("霸总真人版") || !tt.HasText("霸总第二页") || tt.HasText("霸总漫剧版") {
+		t.Fatalf("returning to 全部 did not restore both pages: %q", tt.Texts())
+	}
+	svc.mu.Lock()
+	calls := slices.Clone(svc.searchCalls)
+	svc.mu.Unlock()
+	if len(calls) != 3 || calls[0].filter != hg.SearchAll || calls[0].cursor != "" || calls[1].filter != hg.SearchAll || calls[1].cursor != "next" || calls[2].filter != hg.SearchComic || calls[2].cursor != "" {
+		t.Fatalf("first page, prefetch and category requests = %+v", calls)
 	}
 
 	// Escape pops back to root.
@@ -685,6 +728,7 @@ func TestHGSearchSuggestFilterAndEscape(t *testing.T) {
 }
 
 func TestHGDetailFavoritePersistencePlayerAndTrackView(t *testing.T) {
+	t.Parallel()
 	svc := &stubHGService{
 		discoverFn: func(context.Context, string, string) (hg.Page[hg.Series], error) {
 			return hg.Page[hg.Series]{
@@ -779,6 +823,7 @@ func TestHGDetailFavoritePersistencePlayerAndTrackView(t *testing.T) {
 }
 
 func TestHGErrorBannerAnonymousLimitedAndResetRetry(t *testing.T) {
+	t.Parallel()
 	fail := true
 	var mu sync.Mutex
 	svc := &stubHGService{
@@ -834,6 +879,7 @@ func TestHGErrorBannerAnonymousLimitedAndResetRetry(t *testing.T) {
 }
 
 func TestHGDetailPageRendersSeriesReviewsAndReplies(t *testing.T) {
+	t.Parallel()
 	svc := &stubHGService{
 		getSeriesFn: func(_ context.Context, id string) (hg.Series, error) {
 			return hg.Series{ID: id, Title: "测试剧评剧", EpisodeCount: 1}, nil
@@ -888,6 +934,7 @@ func TestHGDetailPageRendersSeriesReviewsAndReplies(t *testing.T) {
 }
 
 func TestHGDetailUpcomingSeasonSwitchAndNewReleaseNote(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var epCalls []string
 	svc := &stubHGService{
@@ -999,5 +1046,32 @@ func TestHGDetailUpcomingSeasonSwitchAndNewReleaseNote(t *testing.T) {
 		if !tt.HasText(want) {
 			t.Fatalf("upcoming new release detail missing %q: %q", want, tt.Texts())
 		}
+	}
+}
+
+// Watching without tapping 追剧 must still leave the drama findable: the 追剧
+// page opens on 最近观看 while 我的追剧 is empty, and a tab the user picks sticks.
+func TestHGTrackOpensOnRecentWithoutFavorites(t *testing.T) {
+	t.Parallel()
+	a, tt := newHGTestApp(t, &stubHGService{})
+	a.switchMode(modeHongguo)
+	tt.Frame()
+	s := hg.Series{ID: "watched-only", Title: "只看没追的剧", EpisodeCount: 10}
+	if err := a.hg.hist.RecordProgress(s, hg.Episode{ID: "ep-3", Index: 3}, 40*time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	a.hgSelectRoot(hgRootTrack)
+	tt.Frame()
+	if !tt.HasText("只看没追的剧") {
+		t.Fatalf("watched drama not shown on 追剧 page: %q", tt.Texts())
+	}
+
+	if err := tt.Click("我的追剧"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if tt.HasText("只看没追的剧") {
+		t.Fatalf("picking 我的追剧 should show favorites only: %q", tt.Texts())
 	}
 }

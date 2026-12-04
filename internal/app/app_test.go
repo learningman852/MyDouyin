@@ -6,10 +6,13 @@ import (
 	"image"
 	"io"
 	"math"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,8 +41,26 @@ func withRoots(a *app) *app {
 	return a
 }
 
+var testViewMu sync.Mutex
+
+func newTesterSized(a *app, width, height int) *ui.Tester {
+	return ui.NewTester(func(c *ui.Context) {
+		testViewMu.Lock()
+		defer testViewMu.Unlock()
+		a.view(c)
+	}, width, height)
+}
+
+func newPipTester(a *app, width, height int) *ui.Tester {
+	return ui.NewTester(func(c *ui.Context) {
+		testViewMu.Lock()
+		defer testViewMu.Unlock()
+		a.pipView(c)
+	}, width, height)
+}
+
 // newTester shows a's window at its usual size.
-func newTester(a *app) *ui.Tester { return ui.NewTester(a.view, 1100, 760) }
+func newTester(a *app) *ui.Tester { return newTesterSized(a, 1100, 760) }
 
 // ready gives s a player, as once its video has loaded.
 func ready(t *testing.T, s *slot) {
@@ -53,6 +74,7 @@ func ready(t *testing.T, s *slot) {
 // While the video shown plays the display stays on, 听抖音 keeps only the
 // computer awake, and a pause lets both sleep.
 func TestPlayingKeepsAwake(t *testing.T) {
+	t.Parallel()
 	a := &app{pages: []*page{stub("推荐", 2)}}
 	held := map[bool]int{} // holds not released, by whether they keep the display on
 	a.keepAwake = func(_ string, display bool) func() {
@@ -88,6 +110,7 @@ func TestPlayingKeepsAwake(t *testing.T) {
 // on the video pauses; Escape and the back button close the page on top,
 // and nothing closes the feed.
 func TestControls(t *testing.T) {
+	t.Parallel()
 	a := withRoots(&app{pages: []*page{stub("推荐", 3)}})
 	a.feed.next = func() ([]dy.Video, error) { return nil, nil } // 推荐 pressed below refreshes it
 	tt := newTester(a)
@@ -134,10 +157,123 @@ func TestControls(t *testing.T) {
 	if len(a.pages) != 1 {
 		t.Fatal("Escape closed the feed")
 	}
+
+	a.pages = append(a.pages, stub("@作者", 2)) // a mouse's back button goes back as Esc does
+	tt.Frame()
+	tt.Key(0, ui.KeyBack)
+	tt.Frame()
+	if len(a.pages) != 1 || !tt.HasText("推荐") {
+		t.Fatalf("after the mouse's back button: %d pages", len(a.pages))
+	}
+}
+
+func TestVideoPictureMouseSwipe(t *testing.T) {
+	t.Parallel()
+	for _, theater := range []bool{false, true} {
+		t.Run(fmt.Sprintf("theater=%t", theater), func(t *testing.T) {
+			p := stub("推荐", 3)
+			a := withRoots(&app{pages: []*page{p}, theater: theater})
+			tt := newTester(a)
+			tt.Frame()
+			const x, y = 610, 350
+			assert := func(idx int, paused bool) {
+				t.Helper()
+				tt.Frame()
+				if p.idx != idx || a.paused != paused {
+					t.Fatalf("video=%d paused=%t, want video=%d paused=%t", p.idx, a.paused, idx, paused)
+				}
+			}
+			drag := func(dx, dy float32) {
+				tt.Press(x, y)
+				tt.Move(x+dx, y+dy)
+				tt.Release(x+dx, y+dy)
+			}
+
+			drag(2, -3)
+			assert(0, true)
+			drag(0, 100) // dragging past the first video leaves it paused
+			assert(0, true)
+			drag(100, -55)
+			assert(0, true)
+			tt.Press(x, y)
+			tt.Move(x, y-130)
+			assert(0, true) // release is what advances
+			tt.CancelPress()
+			assert(0, true)
+
+			drag(15, -130)
+			assert(1, false)
+			drag(0, 130)
+			assert(0, false)
+			tt.Press(x, y)
+			tt.Move(x, y-110)
+			tt.Move(x, y)
+			tt.Release(x, y)
+			assert(0, false) // a drag that comes back does not become a click
+		})
+	}
+}
+
+// Closing the window quits, unless 关闭窗口时缩到托盘 is on: then it pauses
+// the video and the app stays in the tray, though a quit still closes it.
+func TestCloseToTray(t *testing.T) {
+	t.Parallel()
+	a := withRoots(&app{pages: []*page{stub("推荐", 3)}})
+	tt := newTester(a)
+	tt.Frame()
+	if a.paused || a.keepInTray() {
+		t.Fatalf("off: paused %v, kept", a.paused)
+	}
+	a.closeToTray = true
+	if !a.keepInTray() || !a.paused {
+		t.Fatalf("on: not kept or still playing (paused %v)", a.paused)
+	}
+	if !a.keepInTray() || !a.paused {
+		t.Fatal("a second close played the paused video again")
+	}
+	a.quitting = true
+	if a.keepInTray() {
+		t.Fatal("a quit was kept in the tray")
+	}
+}
+
+// ⌘= and ⌘- step 界面大小 up and down, ⌘0 puts it back, and the view lays
+// out in the zoomed size; the choice is kept across a restart (#37).
+func TestUIScale(t *testing.T) {
+	t.Parallel()
+	file := filepath.Join(t.TempDir(), "settings.json")
+	a := withRoots(&app{pages: []*page{stub("推荐", 3)}, settingsFile: file})
+	tt := newTester(a)
+	tt.SetSize(1400, 900) // room for the regular layout at 125%
+	tt.Frame()
+	step := func(mods ui.Modifiers, k ui.Key, want float32) {
+		t.Helper()
+		tt.Key(mods, k)
+		tt.Frame()
+		tt.Frame()
+		if got := a.zoomScale(); got != want {
+			t.Fatalf("scale = %v, want %v", got, want)
+		}
+		if w, exp := float64(a.regularSize[0]), float64(1400/want); math.Abs(w-exp) > 1 {
+			t.Fatalf("at %v the view is %v wide, want %v", want, w, exp)
+		}
+	}
+	step(ui.Cmd, ui.KeyEqual, 1.1)
+	step(ui.Cmd|ui.Shift, ui.KeyEqual, 1.25) // ⌘+ on a US keyboard
+	step(ui.Cmd, ui.KeyMinus, 1.1)
+	step(ui.Cmd, ui.Key0, 1)
+	step(ui.Cmd, ui.KeyMinus, 0.9)
+	flushTestSettings(t, a)
+	again := withRoots(&app{pages: []*page{stub("推荐", 3)}})
+	again.loadSettings(file)
+	if got := again.zoomScale(); got != 0.9 {
+		t.Fatalf("after restart scale = %v", got)
+	}
 }
 
 // Enter in the search box opens the search. Live: the search runs in the background.
 func TestLiveSearchEnter(t *testing.T) {
+	t.Parallel()
 	c := live(t)
 	a := withRoots(&app{c: c, pages: []*page{stub("推荐", 1)}})
 	tt := newTester(a)
@@ -152,10 +288,30 @@ func TestLiveSearchEnter(t *testing.T) {
 	}
 }
 
+// On the 直播 tab the search box searches the rooms on air, in a page that is
+// itself a 直播 page, so searching there again searches rooms too. The
+// client is offline: every request fails at once.
+func TestSearchFromLiveTab(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dt := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = dt })
+	http.DefaultTransport = &http.Transport{Proxy: func(*http.Request) (*url.URL, error) { return nil, errors.New("offline") }}
+	c, _ := dy.New() // no ttwid offline; the client works on without one
+	live := stub("直播", 1)
+	live.grid, live.liveOnly = true, true
+	a := withRoots(&app{c: c, pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 64)})
+	a.pages = append(a.pages, live)
+	a.search("王者荣耀")
+	if p := a.cur(); p.title != "直播搜索：王者荣耀" || !p.isLiveOnly() || p.verifyPath != dy.SearchLiveVerifyPath("王者荣耀") {
+		t.Fatalf("opened %q liveOnly=%v", p.title, p.isLiveOnly())
+	}
+}
+
 // Clicking the author opens their videos without pausing, Space still pauses
 // after it though the button has the focus, and the author on their own page
 // opens nothing. Live: their videos load in the background.
 func TestLiveAuthor(t *testing.T) {
+	t.Parallel()
 	c := live(t)
 	feed := stub("推荐", 1)
 	feed.list[0].v.AuthorID = "x"
@@ -189,6 +345,7 @@ func TestLiveAuthor(t *testing.T) {
 // a name of which opens its videos; 精选 goes back to the root with every
 // page on it let go. Live: the author's videos load in the background.
 func TestLiveSidebar(t *testing.T) {
+	t.Parallel()
 	c := live(t)
 	a := withRoots(&app{c: c, pages: []*page{stub("推荐", 1)}, follows: []dy.User{{ID: "x", Name: "某人"}}, me: dy.User{Name: "我"}})
 	a.follow = stub("关注", 2)
@@ -232,6 +389,7 @@ func TestLiveSidebar(t *testing.T) {
 // video, which then steps and pauses; Escape and the back button bring the
 // covers back, its videos let go.
 func TestGrid(t *testing.T) {
+	t.Parallel()
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
 	a.root(a.picks)
 	for i, s := range a.picks.list {
@@ -275,6 +433,7 @@ func TestGrid(t *testing.T) {
 }
 
 func TestComments(t *testing.T) {
+	t.Parallel()
 	feed := stub("推荐", 3)
 	ready(t, feed.list[0])
 	a := withRoots(&app{pages: []*page{feed, stub("@作者", 3)}})
@@ -285,6 +444,7 @@ func TestComments(t *testing.T) {
 	open := func() {
 		a.sheet = &sheet{total: 2, done: true, items: []dy.Comment{{Author: "甲", Text: "第一条", Replies: 3}, {Author: "乙", Text: "第二条"}}}
 		tt.Frame()
+		tt.Advance(videoSheetMotion.Duration)
 		if !tt.HasText("第一条") || !tt.HasText("评论 2") || !tt.HasText("展开 3 条回复") || tt.HasText("展开 0 条回复") {
 			t.Fatalf("panel shows %q", tt.Texts())
 		}
@@ -323,6 +483,7 @@ func TestComments(t *testing.T) {
 }
 
 func TestStepFollowsCommentsDrawer(t *testing.T) {
+	t.Parallel()
 	p := &page{
 		title: "推荐",
 		done:  true,
@@ -331,6 +492,8 @@ func TestStepFollowsCommentsDrawer(t *testing.T) {
 			{v: dy.Video{ID: "v1", Author: "乙", Comments: 2}, loading: true},
 			{v: dy.Video{ID: "v2", Author: "丙", Comments: 3}, loading: true},
 			{v: dy.Video{ID: "live1", Author: "丁", Live: &dy.Live{RoomID: "r1"}}, loading: true},
+			{v: dy.Video{ID: "live2", Author: "戊", Live: &dy.Live{RoomID: "r2"}}, loading: true},
+			{v: dy.Video{ID: "v5", Author: "己", Comments: 4}, loading: true},
 		},
 	}
 	p.list[0].comments = &sheet{v: p.list[0].v, total: 1, done: true, items: []dy.Comment{{ID: "c0", Text: "评论0"}}}
@@ -344,16 +507,16 @@ func TestStepFollowsCommentsDrawer(t *testing.T) {
 		t.Fatalf("step to v1: idx=%d reused=%v prevReleased=%v", p.idx, a.sheet == prefetched, p.list[0].comments == nil)
 	}
 
-	a.sheet.related = true
+	a.sheet.tab = sheetTabRelated
 	a.lastNav = time.Time{}
 	a.step(1)
-	if p.idx != 2 || a.sheet == nil || a.sheet.v.ID != "v2" || !a.sheet.related || p.list[1].comments != nil {
+	if p.idx != 2 || a.sheet == nil || a.sheet.v.ID != "v2" || a.sheet.tab != sheetTabRelated || p.list[1].comments != nil {
 		t.Fatalf("step to v2 with related tab: idx=%d sheet=%+v prevReleased=%v", p.idx, a.sheet, p.list[1].comments == nil)
 	}
 
 	a.lastNav = time.Time{}
 	a.step(-1)
-	if p.idx != 1 || a.sheet == nil || a.sheet.v.ID != "v1" || !a.sheet.related || p.list[2].comments != nil {
+	if p.idx != 1 || a.sheet == nil || a.sheet.v.ID != "v1" || a.sheet.tab != sheetTabRelated || p.list[2].comments != nil {
 		t.Fatalf("step back to v1: idx=%d sheet=%+v prevReleased=%v", p.idx, a.sheet, p.list[2].comments == nil)
 	}
 
@@ -363,37 +526,130 @@ func TestStepFollowsCommentsDrawer(t *testing.T) {
 	if p.idx != 3 || a.sheet != nil {
 		t.Fatalf("step onto live room should close comments: idx=%d sheet=%v", p.idx, a.sheet != nil)
 	}
+
+	// Past the live rooms the panel opens again as it was (#29).
+	for range 2 {
+		a.lastNav = time.Time{}
+		a.step(1)
+	}
+	if p.idx != 5 || a.sheet == nil || a.sheet.v.ID != "v5" || a.sheet.tab != sheetTabRelated {
+		t.Fatalf("step past the live rooms: idx=%d sheet=%+v", p.idx, a.sheet)
+	}
+
+	// Closed by hand, it stays closed past a live room.
+	a.sheet = nil
+	for _, d := range []int{-1, 1} {
+		a.lastNav = time.Time{}
+		a.step(d)
+	}
+	if p.idx != 5 || a.sheet != nil {
+		t.Fatalf("closed panel reopened: idx=%d sheet=%v", p.idx, a.sheet != nil)
+	}
 }
 
-// A video saves under a clean name with its bytes intact and no .part left;
-// a missing source fails without leaving anything.
+// The rail's avatar opens TA的作品 beside the video and 评论 the comments,
+// each switching the open panel to its tab, or closing it on its own tab;
+// the comments button stays white while the panel is open (#29).
+func TestRailOpensPanelTabs(t *testing.T) {
+	t.Parallel()
+	p := stub("推荐", 1)
+	p.list[0].v = dy.Video{ID: "v0", Author: "作者", AuthorID: "sec-a", Comments: 1}
+	a := withRoots(&app{pages: []*page{p}})
+	tt := newTester(a)
+	tt.SetSize(1280, 820)
+	tt.Frame()
+	tab := func(how string, want sheetTab) {
+		t.Helper()
+		tt.Frame()
+		if a.sheet == nil || a.sheet.tab != want {
+			t.Fatalf("after %s: sheet=%v tab=%v, want %v", how, a.sheet != nil, a.sheet, want)
+		}
+	}
+	closed := func(how string) {
+		t.Helper()
+		tt.Frame()
+		if a.sheet != nil {
+			t.Fatalf("after %s: panel open on %v", how, a.sheet.tab)
+		}
+	}
+	// The panel's tabs are named as the rail's buttons: the rail's are left
+	// of them.
+	click := func(label string) {
+		t.Helper()
+		r := railButton(t, tt, label)
+		tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
+	}
+	click("TA的作品")
+	tab("the avatar", sheetTabAuthor)
+	if len(a.pages) != 1 {
+		t.Fatalf("the avatar opened a page: %d pages", len(a.pages))
+	}
+	click("评论")
+	tab("评论 over TA的作品", sheetTabComments)
+	if n := redIn(tt, railButton(t, tt, "评论")); n > 0 {
+		t.Fatalf("评论 with the panel open: %d red pixels", n)
+	}
+	click("评论")
+	closed("评论 on its tab")
+	click("TA的作品")
+	click("TA的作品")
+	closed("the avatar on its tab")
+}
+
+// railButton is the box of the leftmost element named label: the rail's
+// button, where the side panel has a tab of that name too.
+func railButton(t *testing.T, tt *ui.Tester, label string) ui.Rect {
+	t.Helper()
+	var r ui.Rect
+	found := false
+	for _, in := range tt.AccessAll() {
+		if in.Name == label && (!found || in.Bounds.X < r.X) {
+			r, found = in.Bounds, true
+		}
+	}
+	if !found {
+		t.Fatalf("no %q in %q", label, tt.Texts())
+	}
+	return r
+}
+
+// redIn counts the red pixels drawn in r, as the accent paints them, in a
+// window SetSize made 1280 wide.
+func redIn(tt *ui.Tester, r ui.Rect) int {
+	img := tt.Image()
+	k := float32(img.Bounds().Dx()) / 1280
+	n := 0
+	for y := int(r.Y * k); y < int((r.Y+r.H)*k); y++ {
+		for x := int(r.X * k); x < int((r.X+r.W)*k); x++ {
+			c := img.RGBAAt(x, y)
+			if c.R > 180 && c.G < 110 && c.B < 130 {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// A video saves under its platform's name, without the characters a file
+// name cannot have.
 func TestSave(t *testing.T) {
-	if got := fileName(dy.Video{ID: "7", Author: "a/b:c*"}); got != "抖音-a_b_c_-7.mp4" {
+	t.Parallel()
+	if got := fileName("抖音", dy.Video{ID: "7", Author: "a/b:c*"}); got != "抖音-a_b_c_-7.mp4" {
 		t.Fatalf("name %q", got)
 	}
-	src, dir := t.TempDir(), t.TempDir()
-	os.WriteFile(src+"/v.mp4", []byte("video bytes"), 0o644)
-	dst, err := copyTo(src+"/v.mp4", dir, "x.mp4")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if b, _ := os.ReadFile(dst); string(b) != "video bytes" {
-		t.Fatalf("copied %q", b)
-	}
-	if _, err := copyTo(src+"/none.mp4", dir, "y.mp4"); err == nil {
-		t.Fatal("a missing source saved")
-	}
-	if ls, _ := os.ReadDir(dir); len(ls) != 1 {
-		t.Fatalf("left %d files", len(ls))
+	if got := fileName("TikTok", dy.Video{ID: "7", Author: "a"}); got != "TikTok-a-7.mp4" {
+		t.Fatalf("name %q", got)
 	}
 }
 
 // 下载, in the rail's 更多, is off until the video is ready, does not pause,
 // and shows its progress.
 func TestSaveButton(t *testing.T) {
+	t.Parallel()
 	p := stub("推荐", 1)
 	s := p.list[0]
-	a := withRoots(&app{pages: []*page{p}, dir: t.TempDir()})
+	c, _ := fakeDouyin(t, func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "gone", http.StatusNotFound) })
+	a := withRoots(&app{pages: []*page{p}, dir: t.TempDir(), c: c})
 	tt := newTester(a)
 	if err := tt.Click("更多"); err != nil {
 		t.Fatal(err)
@@ -486,6 +742,7 @@ func (still) Rewind() error { return nil }
 // pauses. With 连播 on, a video going back to its start asks for the next,
 // and without it, it does not.
 func TestControlBar(t *testing.T) {
+	t.Parallel()
 	p := stub("推荐", 2)
 	ready(t, p.list[0])
 	p.list[0].v.Qualities = []dy.Quality{{Name: "1080P"}, {Name: "720P"}}
@@ -562,6 +819,7 @@ func TestControlBar(t *testing.T) {
 // A burst like a real video's (22 a second) must never overlap within a lane
 // at any moment of its flight; the excess is dropped, the user's own is not.
 func TestDanmakuLanesNeverOverlap(t *testing.T) {
+	t.Parallel()
 	const w = 800
 	f := &dmField{}
 	type flying struct {
@@ -612,6 +870,7 @@ func sameDanmaku(d dy.Danmaku) dy.Danmaku { return d }
 // Dense traffic must keep entering at the right, even with over 40 older
 // comments still crossing the video. Lane spacing already bounds the crowd.
 func TestDanmakuCrowdFillsWidth(t *testing.T) {
+	t.Parallel()
 	for _, width := range []float32{800, 1280} {
 		t.Run(fmt.Sprint(width), func(t *testing.T) {
 			s := &slot{}
@@ -638,6 +897,7 @@ func TestDanmakuCrowdFillsWidth(t *testing.T) {
 // A bullet comment flies from its time for flight, and not before or after;
 // those flown are let go, and the one still flying keeps its lane.
 func TestDanmakuFlight(t *testing.T) {
+	t.Parallel()
 	s := &slot{danmaku: []dy.Danmaku{{At: time.Second, Text: "早了"}, {At: 3 * time.Second, Text: "正在飞"}, {At: 9 * time.Second, Text: "还没到"}}}
 	a := &app{}
 	fly := func(at time.Duration) (map[string]dmFlying, time.Duration) {
@@ -715,6 +975,7 @@ func TestDanmakuLayerPaintsWithoutBuildingTheView(t *testing.T) {
 // The notifications show beside the page, who and what, and close with
 // their button, the bell and Escape, without closing the page.
 func TestNotes(t *testing.T) {
+	t.Parallel()
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, unread: 3})
 	tt := newTester(a)
 	if !tt.HasText("3") {
@@ -744,6 +1005,7 @@ func TestNotes(t *testing.T) {
 // 精选 shows its tabs; another one opens its own covers, and going back to a
 // tab finds its page as it was. Live: the pages load in the background.
 func TestLiveTabs(t *testing.T) {
+	t.Parallel()
 	c := live(t)
 	a := withRoots(&app{c: c, pages: []*page{stub("推荐", 1)}, tabPages: map[int]*page{}})
 	a.tabPages[0] = a.picks
@@ -772,6 +1034,7 @@ func TestLiveTabs(t *testing.T) {
 // 精选's first video is a big card, which plays it; a search's first is a
 // card like the others.
 func TestBigCard(t *testing.T) {
+	t.Parallel()
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
 	for i, s := range a.picks.list {
 		s.v.Desc = fmt.Sprint("视频", i)
@@ -805,6 +1068,7 @@ func TestBigCard(t *testing.T) {
 // On a wide window 精选's big card stays near 16:9 and lines up with the
 // columns under it, rather than stretching across all of them but one.
 func TestBigCardOnWideWindow(t *testing.T) {
+	t.Parallel()
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
 	a.picks = stub("精选", 20)
 	a.picks.grid = true
@@ -812,7 +1076,7 @@ func TestBigCardOnWideWindow(t *testing.T) {
 	for i, s := range a.picks.list {
 		s.v.Desc, s.loading = fmt.Sprint("视频", i), false
 	}
-	tt := ui.NewTester(a.view, 1885, 1104)
+	tt := newTesterSized(a, 1885, 1104)
 	tt.Frame()
 	big, ok := tt.Find("视频0")
 	under, ok2 := tt.Find("视频9") // 6 columns: the big card spans 3, 1 to 6 beside it, 7 to 9 under it
@@ -831,6 +1095,7 @@ func TestBigCardOnWideWindow(t *testing.T) {
 // clock it gives the view, having no sound, counts its own 2 seconds; a
 // rewind, as a loop does, sets that clock back to its start.
 func TestPacedSilent(t *testing.T) {
+	t.Parallel()
 	f, err := media.Open("../../testdata/silent.mp4")
 	if err != nil {
 		t.Fatal(err)
@@ -872,6 +1137,7 @@ func TestPacedSilent(t *testing.T) {
 // included, and Escape or its back button go back to the list, Escape again
 // closes it; the comments and the notifications give way to it.
 func TestDMs(t *testing.T) {
+	t.Parallel()
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
 	a.notes = &notes{done: true}
 	a.dms = &dms{open: -1, chats: []dy.Chat{
@@ -911,13 +1177,63 @@ func TestDMs(t *testing.T) {
 	}
 }
 
+// A video shared in a chat, and the one a notification is about, open on a
+// page of their own when clicked (#68). Live: the video is read from Douyin.
+func TestSharedVideosOpen(t *testing.T) {
+	t.Parallel()
+	const id = "7097473243912621351"
+	a := withRoots(&app{c: live(t), pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 8)})
+	tt := newTester(a)
+	posted := func(how string) {
+		t.Helper()
+		select {
+		case fn := <-a.posted:
+			fn()
+		case <-time.After(20 * time.Second):
+			t.Fatalf("%s: nothing came back", how)
+		}
+	}
+	opened := func(how string) {
+		t.Helper()
+		if p := a.cur(); len(a.pages) != 2 || len(p.list) != 1 || p.list[0].v.ID != id {
+			t.Fatalf("%s: %d pages, toast %q", how, len(a.pages), a.toast)
+		}
+		a.pages = a.pages[:1]
+	}
+	// Opening the chat reads the work, which shows its author on the card and
+	// plays at once when clicked.
+	a.dms = &dms{open: -1, chats: []dy.Chat{{ID: "a", Peer: dy.User{Name: "甲"}, Msgs: []dy.Message{{Text: "[视频] 猫", Share: dy.Share{ID: id}}}}}}
+	tt.Frame()
+	if err := tt.Click("甲"); err != nil {
+		t.Fatal(err)
+	}
+	posted("chat")
+	tt.Frame()
+	if w := a.dms.works[id]; w.Author == "" || !tt.HasText(w.Author) {
+		t.Fatalf("card shows %q, work %+v", tt.Texts(), w.ID)
+	}
+	if err := tt.Click("[视频] 猫"); err != nil {
+		t.Fatal(err)
+	}
+	opened("chat")
+	a.dms = nil
+	a.notes = &notes{done: true, items: []dy.Notice{{User: dy.User{Name: "某人"}, Action: "评论了你的作品", Text: "好看", VideoID: id}}}
+	tt.Frame()
+	if err := tt.Click("查看视频"); err != nil {
+		t.Fatal(err)
+	}
+	posted("notice")
+	opened("notice")
+}
+
 // The comments' 相关推荐 tab lists the related videos; one clicked plays in
 // a page of them, at its place, the list loaded with it.
 func TestRelatedTab(t *testing.T) {
+	t.Parallel()
 	p := stub("推荐", 1)
 	ready(t, p.list[0])
 	a := withRoots(&app{pages: []*page{p}})
-	a.sheet = &sheet{done: true, relDone: true, rel: []dy.Video{{ID: "1", Desc: "相关一", Author: "甲"}, {ID: "2", Desc: "相关二", Author: "乙"}}}
+	a.sheet = &sheet{done: true, rel: &sheetFeed{done: true, items: []dy.Video{{ID: "1", Desc: "相关一", Author: "甲"}, {ID: "2", Desc: "相关二", Author: "乙"}}}}
 	tt := newTester(a)
 	if tt.HasText("相关二") {
 		t.Fatal("related shown before its tab")
@@ -925,7 +1241,7 @@ func TestRelatedTab(t *testing.T) {
 	if err := tt.Click("相关推荐"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Frame()
+	tt.Advance(400 * time.Millisecond) // the comments fade out, then the tab in
 	if !tt.HasText("相关一") || !tt.HasText("相关二") {
 		t.Fatalf("tab shows %q", tt.Texts())
 	}
@@ -942,6 +1258,7 @@ func TestRelatedTab(t *testing.T) {
 // A video of a series shows it under its text, with its episode; a click
 // opens the series' grid. Live: the series loads in the background.
 func TestLiveMixChip(t *testing.T) {
+	t.Parallel()
 	c := live(t)
 	p := stub("推荐", 1)
 	p.list[0].v.Mix = dy.Mix{ID: "1", Name: "某合集", Episode: 2, Updated: 9}
@@ -961,6 +1278,7 @@ func TestLiveMixChip(t *testing.T) {
 // The empty search field drops the hot search list, which a press searches
 // for; typed into, the field hides it. Live: the search runs in the background.
 func TestLiveHotList(t *testing.T) {
+	t.Parallel()
 	c := live(t)
 	a := withRoots(&app{c: c, pages: []*page{stub("推荐", 1)}, hot: []dy.Hot{{Word: "置顶词"}, {Word: "第一热", Value: 120000}}})
 	tt := newTester(a)
@@ -991,6 +1309,7 @@ func TestLiveHotList(t *testing.T) {
 // 我的 shows in the dock once the account is known, with the user's
 // counts and four tabs, each its own grid, which 我的 comes back to.
 func TestMine(t *testing.T) {
+	t.Parallel()
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, me: dy.User{Name: "我自己", Following: 13, Followers: 2, Liked: 45}})
 	tt := newTester(a)
 	if tt.HasText("我的") {
@@ -1029,6 +1348,7 @@ func TestMine(t *testing.T) {
 // Each root comes back as it was left: a video played from 引力场, a page
 // opened over 精选. Pressed with pages over it, a root shows itself.
 func TestRootsKeepWhatWasOpen(t *testing.T) {
+	t.Parallel()
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, me: dy.User{ID: "me", Name: "我自己"}})
 	for i, s := range a.picks.list {
 		s.v.ID, s.v.Desc = fmt.Sprint("p", i), fmt.Sprint("精选视频", i)
@@ -1124,6 +1444,7 @@ func TestLiveRoomUI(t *testing.T) {
 // and stay dimmed till Douyin answers; one Douyin refuses goes back as it
 // was, saying why.
 func TestLikeSave(t *testing.T) {
+	t.Parallel()
 	p := stub("推荐", 1)
 	p.list[0].v = dy.Video{ID: "42", Author: "作者", Likes: 10, Collects: 5}
 	ready(t, p.list[0])
@@ -1132,7 +1453,10 @@ func TestLikeSave(t *testing.T) {
 	answer := make(chan error)
 	var sent []string
 	a.setLiked = func(id string, on bool) error { sent = append(sent, fmt.Sprint("like ", id, " ", on)); return <-answer }
-	a.setSaved = func(id string, on bool) error { sent = append(sent, fmt.Sprint("save ", id, " ", on)); return <-answer }
+	a.setSaved = func(v dy.Video, on bool) error {
+		sent = append(sent, fmt.Sprint("save ", v.ID, " ", on))
+		return <-answer
+	}
 	tt := newTester(a)
 	if err := tt.Click("点赞"); err != nil {
 		t.Fatal(err)
@@ -1160,6 +1484,111 @@ func TestLikeSave(t *testing.T) {
 	}
 }
 
+func TestVideoFeedbackMenuAndSkip(t *testing.T) {
+	t.Parallel()
+	p := stub("推荐", 3)
+	for i, s := range p.list {
+		s.v.ID = fmt.Sprint(i + 1)
+	}
+	ready(t, p.list[0])
+	a := withRoots(&app{pages: []*page{p}, posted: make(chan func(), 8), signedIn: true})
+	tt := newTester(a)
+	a.now = tt.Now
+	sent, reply := make(chan string, 8), make(chan error, 8)
+	a.setRecommended = func(id string, on bool) error {
+		sent <- fmt.Sprintf("recommend %s %t", id, on)
+		return <-reply
+	}
+	a.markNotInterested = func(id string) error {
+		sent <- "skip " + id
+		return <-reply
+	}
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+	}
+	checkSent := func(want string) {
+		t.Helper()
+		select {
+		case got := <-sent:
+			if got != want {
+				t.Fatalf("sent %q, want %q", got, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("nothing sent, want %q", want)
+		}
+	}
+	click("更多")
+	click("推荐给朋友")
+	checkSent("recommend 1 true")
+	if a.videoRecommended(p.list[0]) {
+		t.Fatal("recommendation changed before acknowledgement")
+	}
+	reply <- nil
+	waitFor(t, a, tt, func() bool { return tt.HasText("已推荐给朋友") })
+	click("更多")
+	if !tt.HasText("取消推荐") {
+		t.Fatal("confirmed recommendation did not update the menu")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	tt.Key(0, ui.KeyP)
+	tt.Frame()
+	checkSent("recommend 1 false")
+	reply <- nil
+	waitFor(t, a, tt, func() bool { return tt.HasText("已取消推荐") })
+
+	click("更多")
+	click("不感兴趣")
+	checkSent("skip 1")
+	reply <- errors.New("请求失败")
+	waitFor(t, a, tt, func() bool { return tt.HasText("不感兴趣没成功：请求失败") })
+	if p.idx != 0 {
+		t.Fatal("rejected feedback advanced the video")
+	}
+	tt.Key(0, ui.KeyR)
+	tt.Frame()
+	checkSent("skip 1")
+	if !tt.HasText("正在标记不感兴趣…") || p.idx != 0 {
+		t.Fatalf("R should acknowledge the press without advancing: %v", tt.Texts())
+	}
+	reply <- nil
+	waitFor(t, a, tt, func() bool { return p.idx == 1 && tt.HasText("已标记不感兴趣") })
+	tt.Advance(videoFeedbackNoticeTime)
+	if tt.HasText("已标记不感兴趣") {
+		t.Fatal("the centered notice did not close")
+	}
+
+	a.lastNav = time.Time{}
+	tt.Key(0, ui.KeyR)
+	tt.Frame()
+	checkSent("skip 2")
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if p.idx != 2 {
+		t.Fatal("manual navigation did not advance the video")
+	}
+	reply <- nil
+	waitFor(t, a, tt, func() bool { return a.videoFeedback["2"] == nil })
+	if p.idx != 2 {
+		t.Fatal("late feedback advanced the currently playing video")
+	}
+	next := make(chan []dy.Video, 1)
+	t.Cleanup(func() { close(next) })
+	p.next = func() ([]dy.Video, error) { return <-next, nil }
+	p.done = false
+	tt.Key(0, ui.KeyR)
+	tt.Frame()
+	checkSent("skip 3")
+	reply <- nil
+	waitFor(t, a, tt, func() bool { return p.idx == len(p.list) && p.fetching && tt.HasText("已标记不感兴趣") })
+	next <- []dy.Video{{ID: "4"}}
+	waitFor(t, a, tt, func() bool { return a.shownVideo() != nil && a.shownVideo().v.ID == "4" })
+}
+
 // waitFor runs what a posts and frames, as the window would, until ok or a
 // second has passed.
 func waitFor(t *testing.T, a *app, tt *ui.Tester, ok func() bool) {
@@ -1179,24 +1608,34 @@ func waitFor(t *testing.T, a *app, tt *ui.Tester, ok func() bool) {
 	t.Fatal("timed out")
 }
 
-// 分享 opens a panel of the accounts followed, which its search narrows,
-// typing a space without pausing; a 分享 sends the video to one, showing
-// 发送中… then 已分享; one that fails goes back to 分享 and says why.
+// 分享 opens a panel of whom Douyin's share panel offers, not everyone
+// followed (#53), which its search narrows, typing a space without pausing;
+// a 分享 sends the video to one, showing 发送中… then 已分享; one that fails
+// goes back to 分享 and says why.
 func TestSharePanel(t *testing.T) {
+	t.Parallel()
 	p := stub("推荐", 1)
 	p.list[0].v = dy.Video{ID: "42", Author: "作者"}
 	ready(t, p.list[0])
 	a := withRoots(&app{pages: []*page{p}, posted: make(chan func(), 8),
-		follows: []dy.User{{ID: "a", Name: "甲"}, {ID: "b", Name: "乙 丙"}}})
+		follows: []dy.User{{ID: "z", Name: "只关注没聊过"}}})
+	a.friendsToShare = func() ([]dy.User, error) {
+		return []dy.User{{ID: "a", Name: "甲"}, {ID: "b", Name: "乙 丙"}}, nil
+	}
 	answer := make(chan error)
 	var sent []string
-	a.sendShare = func(id, name string) error { sent = append(sent, id+" "+name); return <-answer }
+	a.sendShare = func(v dy.Video, u dy.User) error { sent = append(sent, v.ID+" "+u.Name); return <-answer }
 	tt := newTester(a)
 	if err := tt.Click("分享"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if !tt.HasText("甲") || !tt.HasText("乙 丙") || !tt.HasText("分享给朋友") {
+	if !tt.HasText("载入中…") {
+		t.Fatalf("before the friends come: %q", tt.Texts())
+	}
+	waitFor(t, a, tt, func() bool { return len(a.shareFriends) == 2 })
+	tt.Frame()
+	if tt.HasText("只关注没聊过") || !tt.HasText("甲") || !tt.HasText("乙 丙") || !tt.HasText("分享给朋友") {
 		t.Fatalf("panel shows %q", tt.Texts())
 	}
 	tt.Click("搜索朋友")
@@ -1231,6 +1670,7 @@ func TestSharePanel(t *testing.T) {
 // Seeking a video's decoder ends what it decodes, as a loop's end does, and
 // its Rewind then goes on from there, its clock with it.
 func TestPacedSeek(t *testing.T) {
+	t.Parallel()
 	f, err := media.Open("../../testdata/silent.mp4")
 	if err != nil {
 		t.Fatal(err)
@@ -1272,6 +1712,7 @@ func TestPacedSeek(t *testing.T) {
 // A press on the progress and a drag show where the video would go, which
 // it goes to on the release.
 func TestProgressDrag(t *testing.T) {
+	t.Parallel()
 	f, err := media.Open("../../testdata/silent.mp4")
 	if err != nil {
 		t.Fatal(err)
@@ -1310,6 +1751,7 @@ func TestProgressDrag(t *testing.T) {
 // window, the bar's controls stay within it: those it has no room for give
 // way, 全屏 and 网页全屏 never, and the time keeps to one line.
 func TestBarFitsNarrowVideo(t *testing.T) {
+	t.Parallel()
 	p := stub("推荐", 1)
 	p.list[0].v.Duration = 260 * time.Second
 	a := withRoots(&app{pages: []*page{p}})
@@ -1346,6 +1788,7 @@ func TestBarFitsNarrowVideo(t *testing.T) {
 // The time over the progress follows the pointer as it slides along, each
 // move, not only when the playing clock next redraws.
 func TestProgressHoverFollows(t *testing.T) {
+	t.Parallel()
 	p := stub("推荐", 1)
 	p.list[0].v.Duration = 100 * time.Second
 	a := withRoots(&app{pages: []*page{p}})
@@ -1371,6 +1814,7 @@ func TestProgressHoverFollows(t *testing.T) {
 // Enter and goes back off if Douyin refuses it; 小窗 takes the video out of
 // the window, which says so, and its own view plays it and closes.
 func TestBarExtras(t *testing.T) {
+	t.Parallel()
 	p := stub("推荐", 1)
 	p.list[0].v = dy.Video{ID: "42", Author: "作者", Duration: time.Minute}
 	ready(t, p.list[0])
@@ -1386,7 +1830,7 @@ func TestBarExtras(t *testing.T) {
 		sent = append(sent, "dm "+id+" "+text)
 		return <-answer
 	}
-	tt := ui.NewTester(a.view, 1400, 820)
+	tt := newTesterSized(a, 1400, 820)
 	if err := tt.Click("稍后再看"); err != nil {
 		t.Fatal(err)
 	}
@@ -1424,7 +1868,7 @@ func TestBarExtras(t *testing.T) {
 	if !a.pipOn || !tt.HasText("小窗播放中") {
 		t.Fatalf("小窗: %v %q", a.pipOn, tt.Texts())
 	}
-	pt := ui.NewTester(a.pipView, 480, 270)
+	pt := newPipTester(a, 480, 270)
 	pt.Move(240, 135)
 	pt.Frame()
 	if !pt.HasText("@作者") {
@@ -1443,6 +1887,7 @@ func TestBarExtras(t *testing.T) {
 // and the search field drops what Douyin suggests for what is typed, until
 // more is typed.
 func TestProfileUsersSuggest(t *testing.T) {
+	t.Parallel()
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
 	s := stub("搜索：美食", 1)
 	s.grid, s.users = true, []dy.User{{ID: "u1", Name: "美食家"}}
@@ -1476,6 +1921,7 @@ func TestProfileUsersSuggest(t *testing.T) {
 // A comment's replies open under it a page at a time, a reply to a reply
 // saying whom it answers, and close; open again, they show without loading.
 func TestReplies(t *testing.T) {
+	t.Parallel()
 	feed := stub("推荐", 1)
 	ready(t, feed.list[0])
 	a := withRoots(&app{pages: []*page{feed}, posted: make(chan func(), 8)})
@@ -1529,6 +1975,10 @@ func TestReplies(t *testing.T) {
 // A slow trackpad swipe sends its scrolls for longer than step's 400 ms;
 // it is one swipe and moves one video. A mouse wheel moves one a notch.
 func TestSwipeStepsOnce(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping slow playback/wall-clock test in short mode")
+	}
 	a := withRoots(&app{pages: []*page{stub("推荐", 5)}})
 	tt := newTester(a)
 	tt.Frame()
@@ -1558,6 +2008,7 @@ func TestSwipeStepsOnce(t *testing.T) {
 // A comment's heart likes it at once, and goes to Douyin as a comment's (a
 // reply as a reply's); one Douyin refuses is put back, and says why.
 func TestCommentLike(t *testing.T) {
+	t.Parallel()
 	feed := stub("推荐", 1)
 	ready(t, feed.list[0])
 	a := withRoots(&app{pages: []*page{feed}, posted: make(chan func(), 8)})
@@ -1608,6 +2059,7 @@ func TestCommentLike(t *testing.T) {
 // A comment's emoji Douyin names are asked for and drawn in its text, a name
 // it does not know stays text, and its pictures are asked for under it.
 func TestCommentEmojiAndPics(t *testing.T) {
+	t.Parallel()
 	a := withRoots(&app{pages: []*page{stub("推荐", 3)}})
 	asked := make(chan string, 8)
 	a.img = newImages(func(u string) ([]byte, error) { asked <- u; return nil, errors.New("offline") }, func(func()) {})
@@ -1640,6 +2092,7 @@ func TestCommentEmojiAndPics(t *testing.T) {
 // emojiSpans makes each emoji Douyin names an object at its rune, as for
 // bullet comments, in the text's size and weight; other names stay text.
 func TestEmojiSpans(t *testing.T) {
+	t.Parallel()
 	a := &app{emoji: map[string]string{"[赞]": "e"}}
 	spans, pics := a.emojiSpans("好看[赞][不认识]啊", 17, 600)
 	if len(spans) != 3 || spans[0].Text != "好看" || spans[1].ObjectWidth == 0 || spans[2].Text != "[不认识]啊" || spans[2].Weight != 600 {
@@ -1656,6 +2109,7 @@ func TestEmojiSpans(t *testing.T) {
 // A toast's text shows on its fill: the theme's Background is clear, which
 // toasts took for their text, leaving a blank pill (2026-11-17).
 func TestToastReadable(t *testing.T) {
+	t.Parallel()
 	a := withRoots(&app{pages: []*page{stub("推荐", 3)}})
 	tt := newTester(a)
 	a.toast = "点赞没成功：抖音没接受"
@@ -1678,10 +2132,62 @@ func TestToastReadable(t *testing.T) {
 	}
 }
 
+// The speed keys show the speed in the middle of the video, one indicator
+// that each press sets anew and that fades out; over a grid, where no video
+// shows, in one toast (#26).
+func TestSpeedIndicator(t *testing.T) {
+	t.Parallel()
+	count := func(tt *ui.Tester, s string) (n int) {
+		for _, text := range tt.Texts() {
+			if text == s {
+				n++
+			}
+		}
+		return n
+	}
+
+	a := withRoots(&app{pages: []*page{stub("推荐", 3)}})
+	tt := newTester(a)
+	for range 3 {
+		a.nudgeSpeed(1)
+		tt.Frame()
+	}
+	// The indicator's label stands alone; the speed button's is "倍速：…".
+	want := fmt.Sprintf("%gx", a.playSpeed())
+	if count(tt, "倍速") != 1 || count(tt, want) != 2 || count(tt, "倍速 "+want) != 0 {
+		t.Fatalf("on the stage, want one indicator of %q and no toast; texts %q", want, tt.Texts())
+	}
+	tt.Advance(indicatorFade)
+	tt.Frame()
+	if count(tt, "倍速") != 0 {
+		t.Fatalf("the indicator still shows %v after it was set", indicatorFade)
+	}
+
+	g := stub("精选", 3)
+	g.grid = true
+	a = &app{pages: []*page{g}, feed: stub("推荐", 3), picks: g}
+	tt = newTester(a)
+	for range 3 {
+		a.nudgeSpeed(1)
+		tt.Frame()
+	}
+	want = fmt.Sprintf("倍速 %gx", a.playSpeed())
+	var toasts []string
+	for _, s := range tt.Texts() {
+		if strings.HasPrefix(s, "倍速 ") { // the toasts, not the speed button's "倍速：…"
+			toasts = append(toasts, s)
+		}
+	}
+	if len(toasts) != 1 || toasts[0] != want {
+		t.Fatalf("over the grid: toasts %q, want just %q", toasts, want)
+	}
+}
+
 // A root pressed again while shown loads anew, from the top where it has a
 // restart; a grid playing goes back to its covers first; the tab shown
 // pressed again refreshes it too.
 func TestRefresh(t *testing.T) {
+	t.Parallel()
 	batch := 0
 	from := func() dy.Pager[dy.Video] {
 		batch++
@@ -1737,16 +2243,17 @@ func TestRefresh(t *testing.T) {
 // A video played past watchedAfter is queued once to tell Douyin, and a
 // batch goes once watchBatch wait; nothing is queued logged out.
 func TestWatchedBatches(t *testing.T) {
+	t.Parallel()
 	var told []string
 	a := &app{signedIn: true, posted: make(chan func(), 64)}
-	a.sendWatched = func(id, uid string) error { told = append(told, id+"/"+uid); return nil }
+	a.sendWatched = func(id, uid string, _ int) error { told = append(told, id+"/"+uid); return nil }
 	for i := range watchBatch {
 		s := &slot{v: dy.Video{ID: fmt.Sprint(i), AuthorUID: "u"}}
 		a.watch(s, time.Second)
 		a.watch(s, watchedAfter+time.Second)
 		a.watch(s, watchedAfter+2*time.Second)
 	}
-	if !a.watchSending {
+	if a.telling == nil {
 		t.Fatalf("a full batch not sent: %d waiting", len(a.watched))
 	}
 	select {
@@ -1755,8 +2262,8 @@ func TestWatchedBatches(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the batch never finished")
 	}
-	if len(told) != watchBatch || told[0] != "0/u" || a.watchSending || len(a.watched) != 0 {
-		t.Fatalf("told %q, sending %v, waiting %d", told, a.watchSending, len(a.watched))
+	if len(told) != watchBatch || told[0] != "0/u" || a.telling != nil || len(a.watched) != 0 {
+		t.Fatalf("told %q, sending %v, waiting %d", told, a.telling != nil, len(a.watched))
 	}
 	a.signedIn = false
 	a.watch(&slot{v: dy.Video{ID: "x"}}, time.Minute)
@@ -1768,6 +2275,7 @@ func TestWatchedBatches(t *testing.T) {
 // 观看历史 shown from elsewhere loads anew from Douyin, after what was
 // watched here and not yet told is told, so it is there.
 func TestHistoryLoadsAnew(t *testing.T) {
+	t.Parallel()
 	var did []string
 	loads := 0
 	from := func() dy.Pager[dy.Video] {
@@ -1779,7 +2287,7 @@ func TestHistoryLoadsAnew(t *testing.T) {
 		}
 	}
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, me: dy.User{ID: "me"}, signedIn: true, posted: make(chan func(), 64)})
-	a.sendWatched = func(id, uid string) error { did = append(did, "told "+id); return nil }
+	a.sendWatched = func(id, uid string, _ int) error { did = append(did, "told "+id); return nil }
 	a.mine = map[string]*page{}
 	for _, n := range mineTabs {
 		a.mine[n] = stub(n, 1)
@@ -1789,7 +2297,7 @@ func TestHistoryLoadsAnew(t *testing.T) {
 	a.mine["观看历史"] = h
 	settle := func() {
 		t.Helper()
-		for h.fetching || a.watchSending {
+		for h.fetching || a.telling != nil {
 			select {
 			case fn := <-a.posted:
 				fn()
@@ -1813,13 +2321,73 @@ func TestHistoryLoadsAnew(t *testing.T) {
 	}
 }
 
+// 观看历史's search field finds, on Enter, the videos whose caption or author
+// has every word typed, through all of the history: pages with none are gone
+// through, and 观看历史 itself stays as it was (#61).
+func TestFindInHistory(t *testing.T) {
+	t.Parallel()
+	pages := [][]dy.Video{
+		{{ID: "a", Desc: "橘猫 跳舞", Author: "甲"}, {ID: "b", Desc: "做饭", Author: "乙"}},
+		{{ID: "c", Desc: "旅行", Author: "丙"}},
+		{{ID: "d", Desc: "日常", Author: "跳舞的橘猫"}, {ID: "e", Desc: "橘猫睡觉", Author: "丁"}},
+	}
+	from := func() dy.Pager[dy.Video] {
+		i := 0
+		return func() ([]dy.Video, error) {
+			if i == len(pages) {
+				return nil, nil
+			}
+			i++
+			return pages[i-1], nil
+		}
+	}
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, me: dy.User{ID: "me"}, signedIn: true, posted: make(chan func(), 64)})
+	h := &page{title: "观看历史", grid: true, next: from(), restart: from}
+	a.mine = map[string]*page{"观看历史": h}
+	tt := newTester(a)
+	run := func(p *page) {
+		t.Helper()
+		for tt.Frame(); p.fetching || !p.done; tt.Frame() {
+			select {
+			case fn := <-a.posted:
+				fn()
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s never finished loading", p.title)
+			}
+		}
+	}
+	a.showMine("观看历史")
+	run(h)
+	if err := tt.Click("搜索观看历史"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("橘猫 跳舞")
+	tt.Key(0, ui.KeyEnter)
+	q := a.cur()
+	if q == h {
+		t.Fatal("Enter opened no results")
+	}
+	run(q)
+	var found, kept []string
+	for _, s := range q.list {
+		found = append(found, s.v.ID)
+	}
+	for _, s := range h.list {
+		kept = append(kept, s.v.ID)
+	}
+	if fmt.Sprint(found) != "[a d]" || fmt.Sprint(kept) != "[a b c d e]" || !tt.HasText("观看历史里的「橘猫 跳舞」") {
+		t.Fatalf("found %v (history %v), texts %q", found, kept, tt.Texts())
+	}
+}
+
 // What waits to be told when the app quits is told after the next launch,
 // once the account it was watched on is back; not to another account.
 func TestWatchedKeptOverQuit(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "settings.json")
 	launch := func(account string) *app {
 		a := &app{signedIn: true, me: dy.User{ID: account}, settingsFile: file, posted: make(chan func(), 64)}
-		a.sendWatched = func(id, uid string) error { return nil }
+		a.sendWatched = func(id, uid string, _ int) error { return nil }
 		return a
 	}
 	a := launch("me")
@@ -1847,11 +2415,32 @@ func TestWatchedKeptOverQuit(t *testing.T) {
 	if len(c.watched) != 0 {
 		t.Fatal("kept after another account came")
 	}
+
+	// The window losing focus as it closes sets a batch off that the closing
+	// page cuts short: it is kept, with what came after it.
+	d := launch("me")
+	hold := make(chan struct{})
+	defer close(hold)
+	d.sendWatched = func(id, uid string, _ int) error { <-hold; return errors.New("窗口已关闭") }
+	d.markWatched(dy.Video{ID: "v3", AuthorUID: "u3"})
+	d.sendWatchedNow()
+	d.markWatched(dy.Video{ID: "v4", AuthorUID: "u4"})
+	d.watchTimer.Stop()
+	d.keepWatched()
+	e := launch("me")
+	e.resumeWatched("me")
+	if e.watchTimer != nil {
+		e.watchTimer.Stop()
+	}
+	if got := fmt.Sprint(e.watched); len(e.watched) != 2 || !strings.Contains(got, "v3") || !strings.Contains(got, "v4") {
+		t.Fatalf("queued after a close mid-batch: %v", got)
+	}
 }
 
 // Comments fetched ahead show at once, nothing asked again; when fetching
 // ahead failed, opening asks again.
 func TestCommentsAhead(t *testing.T) {
+	t.Parallel()
 	asked := 0
 	s := &slot{v: dy.Video{ID: "v"}}
 	s.comments = &sheet{v: s.v, items: []dy.Comment{{Author: "甲", Text: "早到"}},
@@ -1879,6 +2468,7 @@ func TestCommentsAhead(t *testing.T) {
 // with a press held as a hand holds it; in 网页全屏 the comments show beside
 // the video.
 func TestRailHitArea(t *testing.T) {
+	t.Parallel()
 	p := stub("推荐", 1)
 	p.list[0].v = dy.Video{ID: "42", Author: "作者", Comments: 758}
 	p.list[0].comments = &sheet{total: 758, done: true, items: []dy.Comment{{Author: "甲", Text: "第一条"}}}
@@ -1916,6 +2506,7 @@ func TestRailHitArea(t *testing.T) {
 // for it with the first; once passed, held back still, they say so rather
 // than show the verification again, which flashed it (2026-11-19).
 func TestRepliesVerifyOnce(t *testing.T) {
+	t.Parallel()
 	a := &app{posted: make(chan func(), 8), loginOpen: true, login: login{verify: true, stop: func() {}}}
 	held := func() ([]dy.Comment, error) { return nil, dy.ErrVerify }
 	run := func(th *thread) {
@@ -1942,6 +2533,7 @@ func TestRepliesVerifyOnce(t *testing.T) {
 // The progress line follows the playing video between the view's builds, as
 // the bullet comments do, rather than in its half-second steps.
 func TestProgressGlidesBetweenBuilds(t *testing.T) {
+	t.Parallel()
 	p := stub("推荐", 1)
 	s := p.list[0]
 	s.v.Duration, s.resume = time.Minute, 10*time.Second
@@ -1972,6 +2564,7 @@ func TestProgressGlidesBetweenBuilds(t *testing.T) {
 // A danmaku entering or leaving mid-press must never shift rail button IDs or
 // drop clicks on 评论, 点赞, or 收藏.
 func TestDanmakuArrivalDoesNotDropRailClick(t *testing.T) {
+	t.Parallel()
 	p := stub("推荐", 1)
 	p.list[0].v = dy.Video{ID: "42", Author: "作者", Likes: 10, Collects: 5, Comments: 758, Duration: time.Minute}
 	p.list[0].comments = &sheet{total: 758, done: true, items: []dy.Comment{{Author: "甲", Text: "第一条"}}}
@@ -1985,7 +2578,7 @@ func TestDanmakuArrivalDoesNotDropRailClick(t *testing.T) {
 		pages:    []*page{p},
 		posted:   make(chan func(), 16),
 		setLiked: func(string, bool) error { return nil },
-		setSaved: func(string, bool) error { return nil },
+		setSaved: func(dy.Video, bool) error { return nil },
 	})
 	tt := newTester(a)
 	tt.Frame()
@@ -2027,6 +2620,7 @@ func TestDanmakuArrivalDoesNotDropRailClick(t *testing.T) {
 // Releasing an off-screen slot drops its cached comment sheet so scrolled-past
 // videos do not accumulate comments in memory.
 func TestReleaseClearsOffscreenComments(t *testing.T) {
+	t.Parallel()
 	s1 := &slot{v: dy.Video{ID: "1"}, comments: &sheet{total: 10, items: []dy.Comment{{ID: "c1", Text: "a"}}}}
 	s2 := &slot{v: dy.Video{ID: "2"}, comments: &sheet{total: 10, items: []dy.Comment{{ID: "c2", Text: "b"}}}}
 	a := &app{sheet: s2.comments}
@@ -2044,6 +2638,7 @@ func TestReleaseClearsOffscreenComments(t *testing.T) {
 // user is never stranded on an error message, and background comment prefetch
 // does not pop up verification until the comment panel is actually open.
 func TestCommentsAndRepliesRetryAndPrefetchVerify(t *testing.T) {
+	t.Parallel()
 	feed := stub("推荐", 1)
 	ready(t, feed.list[0])
 	a := withRoots(&app{pages: []*page{feed}, posted: make(chan func(), 16)})
@@ -2136,6 +2731,7 @@ func TestCommentsAndRepliesRetryAndPrefetchVerify(t *testing.T) {
 // must stay scrolled at the top when its first page of videos arrives, rather
 // than chasing the footer row to the bottom.
 func TestAuthorGridStaysAtTopAfterLoad(t *testing.T) {
+	t.Parallel()
 	ch := make(chan []dy.Video, 1)
 	author := &page{
 		title:    "@博主",
@@ -2279,6 +2875,7 @@ func TestDanmakuPlaybackSpeedCompensationAndStyleControls(t *testing.T) {
 }
 
 func TestVideoSourceFallbackFor4K(t *testing.T) {
+	t.Parallel()
 	v4k := dy.Video{
 		PlayURL: "https://x/540",
 		Qualities: []dy.Quality{
@@ -2327,5 +2924,210 @@ func TestVideoSourceFallbackFor4K(t *testing.T) {
 	}
 	if a.quality != "4K" {
 		t.Fatalf("stepping changed the choice to %q", a.quality)
+	}
+}
+
+// The top bar's search field keeps clear of whatever is beside it, at the
+// narrowest window too: a long title gives way, and the buttons at the right,
+// as many as a login and an update make them, are not covered.
+func TestTopBarNoOverlap(t *testing.T) {
+	t.Parallel()
+	for _, sub := range []bool{false, true} {
+		for _, w := range []int{960, 1100, 1280} {
+			a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+			a.signedIn, a.me = true, dy.User{Name: "一个名字特别长的抖音用户呀"}
+			a.upd.found = &release{Version: "0.2.42"}
+			if sub {
+				a.pages = append(a.pages, &page{title: "一个相当长的页面标题，比如某个合集的名字", done: true, grid: true})
+			}
+			tt := newTesterSized(a, w, 700)
+			tt.Frame()
+			tt.Frame()
+			var top []ui.AccessInfo
+			for _, ai := range tt.AccessAll() {
+				if b := ai.Bounds; b.Y < 52 && b.W > 0 && b.W < float32(w)/2 {
+					top = append(top, ai)
+				}
+			}
+			field, ok := tt.Access("搜索")
+			if !ok || field.Bounds.W < 120 {
+				t.Fatalf("sub %v, %d px: search field %+v", sub, w, field.Bounds)
+			}
+			within := func(o, in ui.Rect) bool {
+				return o.X <= in.X && o.Y <= in.Y && o.X+o.W >= in.X+in.W && o.Y+o.H >= in.Y+in.H
+			}
+			for i, p := range top {
+				for _, q := range top[i+1:] {
+					a, b := p.Bounds, q.Bounds
+					if a.X < b.X+b.W && b.X < a.X+a.W && a.Y < b.Y+b.H && b.Y < a.Y+a.H && !within(a, b) && !within(b, a) {
+						t.Fatalf("sub %v, %d px: %q %+v over %q %+v", sub, w, p.Name, a, q.Name, b)
+					}
+				}
+			}
+		}
+	}
+}
+
+// 网页全屏 draws no top bar: the stage's top edge moves the window, while the
+// picture below it keeps toggling playback (from #16, by @wjdsg0327).
+func TestTheaterTopEdgeMovesWindow(t *testing.T) {
+	t.Parallel()
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	tt := newTester(a)
+	ready(t, a.pages[0].list[0])
+	a.fill()
+	a.theater = true
+	tt.SetSize(1100, 760)
+	tt.Frame()
+	tt.Move(550, 8)
+	tt.Frame()
+
+	paused := a.paused
+	tt.ClickAt(550, 16) // the strip along the top edge
+	tt.Frame()
+	if a.paused != paused {
+		t.Fatal("the stage's top edge toggled playback instead of moving the window")
+	}
+	tt.ClickAt(550, 300) // the picture, below the strip
+	tt.Frame()
+	if a.paused == paused {
+		t.Fatal("the picture below the strip no longer toggles playback")
+	}
+}
+
+// A window shrunk past what the dock and bars need, while a video plays,
+// fills with the video (网页全屏) on its own and grows back out of it; one
+// the user filled stays so, and one the user took out of it stays out (#16).
+func TestSmallWindowFillsWithVideo(t *testing.T) {
+	t.Parallel()
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	tt := newTester(a)
+	ready(t, a.pages[0].list[0])
+	a.fill()
+	tt.Frame()
+	if a.theater || !tt.HasText("设置") {
+		t.Fatal("a regular window should show the regular layout")
+	}
+	tt.SetSize(520, 320)
+	tt.Frame()
+	tt.Frame()
+	if !a.theater || tt.HasText("设置") {
+		t.Fatalf("shrunk: 网页全屏 %v, texts %q", a.theater, tt.Texts())
+	}
+	tt.SetSize(1100, 760)
+	tt.Frame()
+	tt.Frame()
+	if a.theater || !tt.HasText("设置") {
+		t.Fatal("grown back: the regular layout should return")
+	}
+
+	a.toggleTheater() // by hand
+	tt.SetSize(520, 320)
+	tt.Frame()
+	tt.SetSize(1100, 760)
+	tt.Frame()
+	if !a.theater {
+		t.Fatal("网页全屏 the user chose left as the window grew")
+	}
+	a.toggleTheater()
+	tt.Frame()
+
+	tt.SetSize(520, 320)
+	tt.Frame()
+	a.toggleTheater() // out by hand while small
+	tt.Frame()
+	tt.Frame()
+	if a.theater {
+		t.Fatal("taken out of 网页全屏 by hand, the small window went straight back in")
+	}
+}
+
+func TestAccountCard(t *testing.T) {
+	p := stub("推荐", 1)
+	ready(t, p.list[0])
+	a := withRoots(&app{pages: []*page{p}})
+	a.me = dy.User{ID: "me", Name: "我", Signature: "签名", Followers: 12, Following: 3, Liked: 45}
+	a.signedIn = true
+	a.mine = map[string]*page{}
+	for _, n := range mineTabs {
+		a.mine[n] = stub(n, 1)
+		a.mine[n].grid = true
+	}
+	tt := newTester(a)
+	tt.Frame()
+	r, ok := tt.Find("我")
+	if !ok {
+		t.Fatalf("no account in the top bar: %q", tt.Texts())
+	}
+	tt.Move(r.X+r.W/2, r.Y+r.H/2)
+	for range 10 {
+		tt.Advance(40 * time.Millisecond)
+		tt.Frame()
+	}
+	if !tt.HasText("退出登录") || !tt.HasText("我的喜欢") {
+		t.Fatalf("the card did not open: %q", tt.Texts())
+	}
+	// leaving it fades it out
+	tt.Move(300, 500)
+	for range 12 {
+		tt.Advance(60 * time.Millisecond)
+		tt.Frame()
+	}
+	if tt.HasText("退出登录") {
+		t.Fatalf("the card did not close: %q", tt.Texts())
+	}
+	// a press on 收藏 opens that list, the card going with it
+	tt.Move(r.X+r.W/2, r.Y+r.H/2)
+	for range 10 {
+		tt.Advance(40 * time.Millisecond)
+		tt.Frame()
+	}
+	if err := tt.Click("我的收藏"); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		tt.Frame()
+	}
+	if a.cur() != a.mine["收藏"] {
+		t.Fatalf("press on 我的收藏 opened %q", a.cur().title)
+	}
+}
+
+// useDownloads has saves go to dir, off the user's Downloads.
+func useDownloads(t *testing.T, dir string) {
+	old := downloadsDir
+	downloadsDir = func() (string, error) { return dir, nil }
+	t.Cleanup(func() { downloadsDir = old })
+}
+
+// 下载 tells in a toast how far the video is, the toast then saying where
+// it went (#57).
+func TestSaveVideoShowsProgress(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping slow playback/wall-clock test in short mode")
+	}
+	body := strings.Repeat("v", 4<<20)
+	half := make(chan struct{})
+	c, _ := fakeDouyin(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+		io.WriteString(w, body[:len(body)/2])
+		w.(http.Flusher).Flush()
+		<-half
+		io.WriteString(w, body[len(body)/2:])
+	})
+	dir := t.TempDir()
+	useDownloads(t, dir)
+	s := &slot{v: dy.Video{ID: "9", Author: "作者", PlayURL: "https://x.test/v.mp4"}}
+	a := withRoots(&app{pages: []*page{{title: "推荐", done: true, list: []*slot{s}}}, c: c, posted: make(chan func(), 256)})
+	tt := newTester(a)
+	a.save(s)
+	waitFor(t, a, tt, func() bool { return tt.HasText("下载中 50%（共 4.0 MB）") })
+	close(half)
+	waitFor(t, a, tt, func() bool { return tt.HasText("已存到 下载/抖音-作者-9.mp4") })
+	if tt.HasText("下载中 50%（共 4.0 MB）") {
+		t.Fatal("the progress stayed beside the outcome")
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "抖音-作者-9.mp4")); err != nil || len(b) != len(body) {
+		t.Fatalf("saved %d bytes: %v", len(b), err)
 	}
 }

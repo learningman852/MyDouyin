@@ -1,7 +1,10 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"image/png"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,7 +30,7 @@ type fakeHGService struct {
 func (f *fakeHGService) Discover(context.Context, string, string) (hg.Page[hg.Series], error) {
 	return hg.Page[hg.Series]{}, nil
 }
-func (f *fakeHGService) Search(context.Context, string, string, []string) (hg.Page[hg.Series], error) {
+func (f *fakeHGService) Search(context.Context, string, string, hg.SearchFilter) (hg.Page[hg.Series], error) {
 	return hg.Page[hg.Series]{}, nil
 }
 func (f *fakeHGService) Suggest(context.Context, string) ([]string, error) { return nil, nil }
@@ -44,11 +47,16 @@ func (f *fakeHGService) ShortFilter(context.Context, string, map[string]string, 
 func (f *fakeHGService) NewReleases(context.Context, string, string) (hg.NewReleasePage, error) {
 	return hg.NewReleasePage{}, nil
 }
-func (f *fakeHGService) GetSeries(context.Context, string) (hg.Series, error) { return hg.Series{}, nil }
+func (f *fakeHGService) GetSeries(context.Context, string) (hg.Series, error) {
+	return hg.Series{}, nil
+}
 func (f *fakeHGService) ListEpisodes(context.Context, string) ([]hg.Episode, error) {
 	return nil, nil
 }
 func (f *fakeHGService) Seasons(context.Context, string) ([]hg.Season, error) { return nil, nil }
+func (f *fakeHGService) GetSeriesBatch(context.Context, []string) ([]hg.Series, error) {
+	return nil, nil
+}
 func (f *fakeHGService) SeriesRecommend(context.Context, string) ([]hg.Series, error) {
 	return nil, nil
 }
@@ -75,6 +83,7 @@ func (f *fakeHGService) ListSeriesReplies(context.Context, string, string, strin
 	return hg.CommentPage{}, nil
 }
 func (f *fakeHGService) Image(context.Context, string) ([]byte, error) { return nil, nil }
+func (f *fakeHGService) MediaClient() *http.Client                     { return nil }
 
 func (f *fakeHGService) Reconfigure(cfg hg.Config) error {
 	f.mu.Lock()
@@ -93,6 +102,7 @@ func (f *fakeHGService) ResetDevice(context.Context) error {
 }
 
 func TestModeSwitchLazyHGAndDouyinRelease(t *testing.T) {
+	t.Parallel()
 	feed := stub("推荐", 2)
 	ready(t, feed.list[0])
 	heldSlot := &slot{v: dy.Video{ID: "held"}}
@@ -172,6 +182,7 @@ func TestModeSwitchLazyHGAndDouyinRelease(t *testing.T) {
 }
 
 func TestBrandMenuEscapeAndOutsideClick(t *testing.T) {
+	t.Parallel()
 	a := withRoots(&app{pages: []*page{stub("推荐", 1), stub("搜索：猫", 1)}})
 	tt := newTester(a)
 	tt.Frame()
@@ -207,6 +218,7 @@ func TestBrandMenuEscapeAndOutsideClick(t *testing.T) {
 }
 
 func TestSettingsModeAndHGRoundTrip(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	file := filepath.Join(dir, "settings.json")
 
@@ -225,7 +237,7 @@ func TestSettingsModeAndHGRoundTrip(t *testing.T) {
 	a.hgDirect = false
 	a.hgSignerURL = "https://signer.example/sign"
 	a.hgSignerToken = "secret-token"
-	a.saveSettings()
+	flushTestSettings(t, a)
 
 	raw, err := os.ReadFile(file)
 	if err != nil {
@@ -291,6 +303,7 @@ func TestHongguoShellViewAndAccentIsolation(t *testing.T) {
 }
 
 func TestHGSettingsReconfigureAndReset(t *testing.T) {
+	t.Parallel()
 	fake := &fakeHGService{}
 	a := withRoots(&app{
 		pages:    []*page{stub("推荐", 1)},
@@ -366,6 +379,7 @@ func TestHGSettingsReconfigureAndReset(t *testing.T) {
 }
 
 func TestBrandSwitcherPositionUnifiedAcrossModesAndPages(t *testing.T) {
+	t.Parallel()
 	if got := brandBarLeftFor("windows"); got != 20 {
 		t.Fatalf("brandBarLeftFor(windows) = %v, want 20", got)
 	}
@@ -427,20 +441,66 @@ func TestBrandSwitcherPositionUnifiedAcrossModesAndPages(t *testing.T) {
 }
 
 func TestBrandLogoPerMode(t *testing.T) {
+	t.Parallel()
 	a := &app{}
-	a.mode = modeDouyin
-	if got := a.brandLogo(); got != logo || got == nil {
-		t.Fatalf("modeDouyin brandLogo = %v, want non-nil logo", got)
+	cases := []struct {
+		mode appMode
+		want *ui.Bitmap
+	}{
+		{modeDouyin, logo},
+		{modeHongguo, hongguoLogo},
+		{modeTikTok, tiktokLogo},
+		{modeBili, biliLogo},
+		{modeYouTube, youtubeLogo},
+		{modeRenren, renrenLogo},
 	}
-	a.mode = modeHongguo
-	if got := a.brandLogo(); got != hongguoLogo || got == nil {
-		t.Fatalf("modeHongguo brandLogo = %v, want non-nil hongguoLogo", got)
+	seen := make(map[*ui.Bitmap]appMode, len(cases))
+	for _, tc := range cases {
+		a.mode = tc.mode
+		got := a.brandLogo()
+		if got == nil || got != tc.want {
+			t.Fatalf("%s brandLogo = %v, want non-nil %v", tc.mode, got, tc.want)
+		}
+		if prev, dup := seen[got]; dup {
+			t.Fatalf("%s shares bitmap with %s", tc.mode, prev)
+		}
+		seen[got] = tc.mode
 	}
-	a.mode = modeTikTok
-	if got := a.brandLogo(); got != tiktokLogo || got == nil {
-		t.Fatalf("modeTikTok brandLogo = %v, want non-nil tiktokLogo", got)
+}
+
+func TestModeLogosTransparentCorners(t *testing.T) {
+	t.Parallel()
+	assets := []struct {
+		name string
+		raw  []byte
+	}{
+		{"logo.png", logoPNG},
+		{"hongguo_logo.png", hongguoLogoPNG},
+		{"tiktok_logo.png", tiktokLogoPNG},
+		{"bili_logo.png", biliLogoPNG},
+		{"youtube_logo.png", youtubeLogoPNG},
+		{"renren_logo.png", renrenLogoPNG},
 	}
-	if tiktokLogo == logo || tiktokLogo == hongguoLogo {
-		t.Fatal("tiktokLogo should be distinct from logo and hongguoLogo")
+	for _, asset := range assets {
+		img, err := png.Decode(bytes.NewReader(asset.raw))
+		if err != nil {
+			t.Fatalf("decode %s: %v", asset.name, err)
+		}
+		b := img.Bounds()
+		if b.Dx() != 128 || b.Dy() != 128 {
+			t.Fatalf("%s size = %dx%d, want 128x128", asset.name, b.Dx(), b.Dy())
+		}
+		corners := [][2]int{
+			{b.Min.X, b.Min.Y},
+			{b.Max.X - 1, b.Min.Y},
+			{b.Min.X, b.Max.Y - 1},
+			{b.Max.X - 1, b.Max.Y - 1},
+		}
+		for _, pt := range corners {
+			_, _, _, alpha := img.At(pt[0], pt[1]).RGBA()
+			if alpha != 0 {
+				t.Fatalf("%s corner (%d,%d) alpha = %d, want 0 (transparent rounded corner)", asset.name, pt[0], pt[1], alpha)
+			}
+		}
 	}
 }

@@ -132,7 +132,7 @@ func (a *app) mobileView(c *ui.Context, p *page) {
 				case p.user != nil:
 					a.profileHeader(c, *p.user, false)
 				case len(p.users) > 0:
-					a.usersRow(c.Key("users"), p.users)
+					a.usersRow(c.Key("users"), p.users, nil)
 				}
 				ui.Row(c.Key("m-grid")).Grow(1).Padding(0, 6, 6, 6).AlignItems(ui.Stretch).Children(func() { a.grid(c, p) })
 			}
@@ -285,7 +285,8 @@ func commentPanelWidth(c *ui.Context) float32 {
 		w, _ := c.Size()
 		return max(280, w-8)
 	}
-	return 360
+	w, _ := c.Size()
+	return sideW(w)
 }
 
 // hgMobileView is Hongguo on a phone: its roots across the top bar, the
@@ -340,15 +341,15 @@ func (a *app) hgMobileView(c *ui.Context, h *hgApp) {
 		})
 		if a.m.search {
 			ui.Row(c.Key("hg-m-search")).Height(44).Padding(4, 10, 4, 10).Gap(8).AlignItems(ui.Center).Children(func() {
-				in := ui.TextInput(c.Key("hg-m-search-in"), &h.query).Bind(&h.searchBox).Grow(1).Height(36).
+				in := ui.TextInput(c.Key("hg-m-search-in"), &a.query).Bind(&h.searchBox).Grow(1).Height(36).
 					Placeholder("搜索短剧、漫剧、演员…").Label("搜索").ReturnKey(ui.ReturnSearch)
 				if in.Submitted() {
 					a.m.search = false
-					a.hgSearch(h.query)
+					a.hgSearch(a.query)
 				}
 				if ui.Button(c.Key("hg-m-search-go"), "搜索").Clicked() {
 					a.m.search = false
-					a.hgSearch(h.query)
+					a.hgSearch(a.query)
 				}
 			})
 		}

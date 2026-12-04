@@ -3,6 +3,7 @@ package hg
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -35,11 +36,30 @@ func isZeroEpisodeStatusText(raw string) bool {
 	}
 }
 
+// Content types of model.ContentType the client acts on. Episodes default to
+// motion comics (1004) on the playback API; PUGC single videos (漫剧解说 and
+// the like) only resolve under their own type.
+const (
+	ContentTypePUGC        = 1001
+	ContentTypeMotionComic = 1004
+)
+
+// BookTypeForContent is the cloud history book type a content type is kept
+// under, 0 when it has none of its own.
+func BookTypeForContent(contentType int) int {
+	if contentType == ContentTypePUGC {
+		return BookTypeSingle
+	}
+	return 0
+}
+
 type Config struct {
-	ProfileDir  string
-	SignerURL   string
-	SignerToken string
-	Direct      bool
+	ProfileDir              string
+	SignerURL               string
+	SignerToken             string
+	Direct                  bool
+	PlaybackConfigURL       string
+	PlaybackConfigPublicKey string
 }
 
 type Series struct {
@@ -56,6 +76,10 @@ type Series struct {
 	ReleaseStatus ReleaseStatus
 	Actors        []string
 	Tags          []string
+	ContentType   int
+	// PublishAt is when an upcoming series is announced to come out, as the
+	// 上新 calendar gives it; zero elsewhere.
+	PublishAt time.Time
 }
 
 func (s Series) IsUpcoming() bool {
@@ -93,11 +117,12 @@ func (s Series) DisplayStatus() string {
 }
 
 type Episode struct {
-	ID       string
-	Index    int
-	Title    string
-	Duration time.Duration
-	CoverURL string
+	ID          string
+	Index       int
+	Title       string
+	Duration    time.Duration
+	CoverURL    string
+	ContentType int
 }
 
 type Stream struct {
@@ -114,6 +139,10 @@ type Stream struct {
 	HLS        bool
 	Dash       bool
 	Protected  bool
+	// InitRange and IndexRange are the byte ranges of a segmented stream's
+	// init and index boxes ("start-end"), when the model gives them.
+	InitRange  string
+	IndexRange string
 }
 
 type Playback struct {
@@ -125,6 +154,10 @@ type Playback struct {
 	ExpiresAt time.Time
 	Protected bool
 	Streams   []Stream
+
+	AudioBackupURL  string
+	AudioInitRange  string
+	AudioIndexRange string
 }
 
 type Danmaku struct {
@@ -286,7 +319,7 @@ type Page[T any] struct {
 
 type Service interface {
 	Discover(ctx context.Context, channel, cursor string) (Page[Series], error)
-	Search(ctx context.Context, query, cursor string, filters []string) (Page[Series], error)
+	Search(ctx context.Context, query, cursor string, filter SearchFilter) (Page[Series], error)
 	Suggest(ctx context.Context, prefix string) ([]string, error)
 	HotSearch(ctx context.Context) (HotSearch, error)
 	ShortRank(ctx context.Context, content, board, cursor string) (ShortRankPage, error)
@@ -294,6 +327,7 @@ type Service interface {
 	ShortFilter(ctx context.Context, genre string, selected map[string]string, cursor string) (Page[Series], error)
 	NewReleases(ctx context.Context, date, cursor string) (NewReleasePage, error)
 	GetSeries(ctx context.Context, seriesID string) (Series, error)
+	GetSeriesBatch(ctx context.Context, seriesIDs []string) ([]Series, error)
 	ListEpisodes(ctx context.Context, seriesID string) ([]Episode, error)
 	Seasons(ctx context.Context, seriesID string) ([]Season, error)
 	SeriesRecommend(ctx context.Context, seriesID string) ([]Series, error)
@@ -307,5 +341,6 @@ type Service interface {
 	ListSeriesReplies(ctx context.Context, seriesID, commentID, cursor string) (CommentPage, error)
 	ResetDevice(ctx context.Context) error
 	Image(ctx context.Context, rawURL string) ([]byte, error)
+	MediaClient() *http.Client
 	Reconfigure(cfg Config) error
 }

@@ -2,10 +2,13 @@ package hg
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -19,6 +22,7 @@ import (
 	"github.com/beilunyang/openhongguo/adapters/memstore"
 	"github.com/beilunyang/openhongguo/sdk"
 	"github.com/beilunyang/openhongguo/sdk/model"
+	"golang.org/x/net/http/httpproxy"
 )
 
 const (
@@ -27,54 +31,79 @@ const (
 	maxResponseBytes   = 8 << 20
 	maxImageBytes      = 16 << 20
 	maxEpisodePages    = 30
+	// maxContentTypes bounds the episode content-type hints; the map is
+	// dropped whole when it fills, as a lost hint only costs a retry.
+	maxContentTypes = 4096
 )
 
 var _ Service = (*Client)(nil)
 
 type Client struct {
-	mu                sync.RWMutex
-	cfg               Config
+	mu  sync.RWMutex
+	cfg Config
+	clientRuntime
+	commentOrigin   string
+	commentDeviceID string
+	commentIID      string
+
+	// contentTypes maps episode and series ids to their content type, as
+	// listings saw it, so playback can ask for a PUGC video under 1001.
+	contentTypes map[string]int
+	// fallbackBase is the playback fallback's API origin; tests point it
+	// at a local server.
+	fallbackBase string
+}
+
+// clientRuntime is what Reconfigure rebuilds from a Config.
+type clientRuntime struct {
 	profilePath       string
 	remoteProfilePath string
-	sdk               *sdk.Client
-	remoteSDK         *sdk.Client
-	imgClient         *http.Client
-	commentClient     *http.Client
-	commentOrigin     string
-	commentDeviceID   string
-	commentIID        string
+	// profiles is the local SDK's device store, so the playback fallback
+	// signs as the device the SDK registered, on disk or in memory.
+	profiles       sdk.ProfileStore
+	sdk            *sdk.Client
+	remoteSDK      *sdk.Client
+	imgClient      *http.Client
+	commentClient  *http.Client
+	mediaClient    *http.Client
+	fallbackClient *http.Client
+	playbackCfg    *playbackConfigStore
 }
 
 func New(cfg Config) (*Client, error) {
-	sc, remoteSC, imgClient, commentClient, pPath, rPath, err := buildRuntime(cfg)
+	rt, err := buildRuntime(cfg)
 	if err != nil {
 		return nil, err
 	}
-	return &Client{
-		cfg:               cfg,
-		profilePath:       pPath,
-		remoteProfilePath: rPath,
-		sdk:               sc,
-		remoteSDK:         remoteSC,
-		imgClient:         imgClient,
-		commentClient:     commentClient,
-		commentOrigin:     defaultCommentOrigin,
-	}, nil
+	return &Client{cfg: cfg, clientRuntime: rt, commentOrigin: defaultCommentOrigin}, nil
+}
+
+func (c *Client) noteContentType(id string, contentType int) {
+	if id == "" || contentType <= 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.contentTypes == nil || len(c.contentTypes) >= maxContentTypes {
+		c.contentTypes = make(map[string]int)
+	}
+	c.contentTypes[id] = contentType
+	c.mu.Unlock()
+}
+
+func (c *Client) contentType(id string) int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.contentTypes[id]
 }
 
 func (c *Client) Reconfigure(cfg Config) error {
-	sc, remoteSC, imgClient, commentClient, pPath, rPath, err := buildRuntime(cfg)
+	rt, err := buildRuntime(cfg)
 	if err != nil {
 		return err
 	}
 	c.mu.Lock()
 	c.cfg = cfg
-	c.profilePath = pPath
-	c.remoteProfilePath = rPath
-	c.sdk = sc
-	c.remoteSDK = remoteSC
-	c.imgClient = imgClient
-	c.commentClient = commentClient
+	c.clientRuntime = rt
 	if c.commentOrigin == "" {
 		c.commentOrigin = defaultCommentOrigin
 	}
@@ -103,17 +132,39 @@ func (c *Client) imageClient() *http.Client {
 	return hc
 }
 
-func buildRuntime(cfg Config) (*sdk.Client, *sdk.Client, *http.Client, *http.Client, string, string, error) {
+// MediaClient returns an HTTP client for video stream fetches through the
+// loopback proxy, honoring cfg.Direct without a total request timeout.
+func (c *Client) MediaClient() *http.Client {
+	c.mu.RLock()
+	hc := c.mediaClient
+	c.mu.RUnlock()
+	return hc
+}
+
+func (c *Client) playbackConfigStore() *playbackConfigStore {
+	c.mu.RLock()
+	store := c.playbackCfg
+	c.mu.RUnlock()
+	return store
+}
+
+// CurrentPlaybackConfig returns the active signed/default playback route and
+// signing parameters.
+func (c *Client) CurrentPlaybackConfig() PlaybackConfig {
+	return c.playbackConfigStore().Current()
+}
+
+// RefreshPlaybackConfig fetches, verifies, and activates the latest signed
+// remote playback config immediately.
+func (c *Client) RefreshPlaybackConfig(ctx context.Context) (PlaybackConfig, error) {
+	return c.playbackConfigStore().RefreshNow(ctx)
+}
+
+func buildRuntime(cfg Config) (clientRuntime, error) {
 	signerURL := strings.TrimSpace(cfg.SignerURL)
 	signerToken := strings.TrimSpace(cfg.SignerToken)
 	localPath, remotePath := resolveProfilePaths(cfg)
-
-	newStore := func(p string) sdk.ProfileStore {
-		if p == "" {
-			return memstore.New()
-		}
-		return filestore.New(p)
-	}
+	localStore := newProfileStore(localPath)
 
 	var transport sdk.Transport
 	if cfg.Direct {
@@ -124,30 +175,50 @@ func buildRuntime(cfg Config) (*sdk.Client, *sdk.Client, *http.Client, *http.Cli
 
 	localSC, err := sdk.NewClient(sdk.Options{
 		Transport:     transport,
-		ProfileStore:  newStore(localPath),
+		ProfileStore:  localStore,
 		RetryAttempts: 2,
 	})
 	if err != nil {
-		return nil, nil, nil, nil, "", "", err
+		return clientRuntime{}, err
 	}
 
 	var remoteSC *sdk.Client
 	if signerURL != "" {
 		remoteSC, err = sdk.NewClient(sdk.Options{
 			Transport:     transport,
-			ProfileStore:  newStore(remotePath),
+			ProfileStore:  newProfileStore(remotePath),
 			SignerURL:     signerURL,
 			SignerToken:   signerToken,
 			RetryAttempts: 2,
 		})
 		if err != nil {
-			return nil, nil, nil, nil, "", "", err
+			return clientRuntime{}, err
 		}
 	}
 
-	imgClient := newImageHTTPClient(cfg.Direct)
-	commentClient := newCommentHTTPClient(cfg.Direct)
-	return localSC, remoteSC, imgClient, commentClient, localPath, remotePath, nil
+	var playbackCfgPath string
+	if dir := strings.TrimSpace(cfg.ProfileDir); dir != "" {
+		playbackCfgPath = filepath.Join(dir, playbackConfigFile)
+	}
+	playbackCfg := newPlaybackConfigStore(
+		cfg.PlaybackConfigURL,
+		cfg.PlaybackConfigPublicKey,
+		playbackCfgPath,
+		newPlaybackConfigHTTPClient(),
+	)
+
+	return clientRuntime{
+		profilePath:       localPath,
+		remoteProfilePath: remotePath,
+		profiles:          localStore,
+		sdk:               localSC,
+		remoteSDK:         remoteSC,
+		imgClient:         newImageHTTPClient(cfg.Direct),
+		commentClient:     newCommentHTTPClient(cfg.Direct),
+		mediaClient:       newMediaHTTPClient(cfg.Direct),
+		fallbackClient:    newFallbackHTTPClient(cfg.Direct),
+		playbackCfg:       playbackCfg,
+	}, nil
 }
 
 func resolveProfilePaths(cfg Config) (localPath, remotePath string) {
@@ -160,6 +231,44 @@ func resolveProfilePaths(cfg Config) (localPath, remotePath string) {
 		remotePath = filepath.Join(dir, remoteProfileFile)
 	}
 	return localPath, remotePath
+}
+
+type resilientProfileStore struct {
+	inner *filestore.Store
+}
+
+func newProfileStore(path string) sdk.ProfileStore {
+	if path == "" {
+		return memstore.New()
+	}
+	return &resilientProfileStore{inner: filestore.New(path)}
+}
+
+func (s *resilientProfileStore) Load(ctx context.Context) (*sdk.DeviceProfile, error) {
+	p, err := s.inner.Load(ctx)
+	if err == nil || errors.Is(err, sdk.ErrProfileNotFound) || ctx.Err() != nil {
+		return p, err
+	}
+	if isCorruptJSONError(err) {
+		if rerr := s.inner.Reset(ctx); rerr == nil {
+			return nil, sdk.ErrProfileNotFound
+		}
+	}
+	return nil, err
+}
+
+func (s *resilientProfileStore) Save(ctx context.Context, p *sdk.DeviceProfile) error {
+	return s.inner.Save(ctx, p)
+}
+
+func (s *resilientProfileStore) Reset(ctx context.Context) error {
+	return s.inner.Reset(ctx)
+}
+
+func isCorruptJSONError(err error) bool {
+	var syn *json.SyntaxError
+	var typ *json.UnmarshalTypeError
+	return errors.As(err, &syn) || errors.As(err, &typ) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 func newDirectTransport() sdk.Transport {
@@ -183,6 +292,44 @@ func newImageHTTPClient(direct bool) *http.Client {
 		Timeout:   15 * time.Second,
 		Transport: tr,
 	}
+}
+
+func newFallbackHTTPClient(direct bool) *http.Client {
+	tr := cloneDefaultHTTPTransport()
+	if direct {
+		tr.Proxy = nil
+	}
+	return &http.Client{
+		Timeout:   20 * time.Second,
+		Transport: tr,
+	}
+}
+
+func newPlaybackConfigHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout:   playbackConfigFetchTimeout,
+		Transport: cloneDefaultHTTPTransport(),
+	}
+}
+
+func newMediaHTTPClient(direct bool) *http.Client {
+	tr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		ResponseHeaderTimeout: 20 * time.Second,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       60 * time.Second,
+	}
+	if !direct {
+		tr.Proxy = func(r *http.Request) (*url.URL, error) {
+			return httpproxy.FromEnvironment().ProxyFunc()(r.URL)
+		}
+	}
+	return &http.Client{Transport: tr}
 }
 
 func cloneDefaultHTTPTransport() *http.Transport {
@@ -279,11 +426,22 @@ func (c *Client) Discover(ctx context.Context, channel, cursor string) (Page[Ser
 	return mapSummaryPage(page), nil
 }
 
-func (c *Client) Search(ctx context.Context, query, cursor string, filters []string) (Page[Series], error) {
-	page, err := c.sdkClient().Search(ctx, query, sdk.SearchOptions{
-		Cursor:  cursor,
-		Filters: filters,
-	})
+type SearchFilter string
+
+const (
+	SearchAll       SearchFilter = ""
+	SearchShortPlay SearchFilter = sdk.SearchFilterShortPlay
+	SearchComic     SearchFilter = sdk.SearchFilterComic
+	SearchAIComic   SearchFilter = sdk.SearchFilterAIComic
+	SearchFilm      SearchFilter = sdk.SearchFilterFilm
+)
+
+func (c *Client) Search(ctx context.Context, query, cursor string, filter SearchFilter) (Page[Series], error) {
+	opts := sdk.SearchOptions{Cursor: cursor}
+	if filter != SearchAll {
+		opts.Filters = []string{string(filter)}
+	}
+	page, err := c.sdkClient().Search(ctx, query, opts)
 	if err != nil {
 		return Page[Series]{}, err
 	}
@@ -374,7 +532,27 @@ func (c *Client) GetSeries(ctx context.Context, seriesID string) (Series, error)
 	if err != nil {
 		return Series{}, err
 	}
-	return mapSeriesDetail(series), nil
+	s := mapSeriesDetail(series)
+	c.noteContentType(s.ID, s.ContentType)
+	return s, nil
+}
+
+// GetSeriesBatch loads several series at once, those found in the order of
+// seriesIDs.
+func (c *Client) GetSeriesBatch(ctx context.Context, seriesIDs []string) ([]Series, error) {
+	details, err := c.sdkClient().GetSeriesBatch(ctx, seriesIDs)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Series, 0, len(details))
+	for _, d := range details {
+		if d.Series != nil {
+			s := mapSeriesDetail(d.Series)
+			c.noteContentType(s.ID, s.ContentType)
+			out = append(out, s)
+		}
+	}
+	return out, nil
 }
 
 func (c *Client) ListEpisodes(ctx context.Context, seriesID string) ([]Episode, error) {
@@ -415,12 +593,15 @@ func (c *Client) ListEpisodes(ctx context.Context, seriesID string) ([]Episode, 
 			if title == "" {
 				title = fmt.Sprintf("第%d集", idx)
 			}
+			ct := cmp.Or(int(ep.ContentType), c.contentType(seriesID))
+			c.noteContentType(ep.ID, ct)
 			out = append(out, Episode{
-				ID:       ep.ID,
-				Index:    idx,
-				Title:    title,
-				Duration: ep.Duration,
-				CoverURL: ep.CoverURL,
+				ID:          ep.ID,
+				Index:       idx,
+				Title:       title,
+				Duration:    ep.Duration,
+				CoverURL:    ep.CoverURL,
+				ContentType: ct,
 			})
 		}
 		if !page.HasMore || page.Cursor == "" || page.Cursor == cursor {
@@ -558,20 +739,77 @@ func resolvePlaybackWith(ctx context.Context, sc *sdk.Client, episodeID string) 
 	return pb, nil
 }
 
+const maxLocalBudgetWithRemote = 10 * time.Second
+
+// ResolvePlayback resolves episodeID through the unified local playback route
+// table (hgsign + signed PlaybackConfig), refreshes the signed remote config
+// once on gateway empty-200 failure, and falls back to the optional remote
+// signer SDK when configured.
 func (c *Client) ResolvePlayback(ctx context.Context, episodeID string) (Playback, error) {
-	localSC, remoteSC := c.playbackClients()
-	pb, err := resolvePlaybackWith(ctx, localSC, episodeID)
-	if err != nil && remoteSC != nil && shouldFallbackToRemoteSigner(err) && ctx.Err() == nil {
-		if rpb, rerr := resolvePlaybackWith(ctx, remoteSC, episodeID); rerr == nil {
-			pb, err = rpb, nil
+	if strings.TrimSpace(episodeID) == "" {
+		return Playback{}, errors.New("hg: empty episode ID")
+	}
+	if err := ctx.Err(); err != nil {
+		return Playback{}, err
+	}
+
+	c.mu.RLock()
+	remoteSC := c.remoteSDK
+	cfgStore := c.playbackCfg
+	fallbackBase := c.fallbackBase
+	cfgURL := strings.TrimSpace(c.cfg.PlaybackConfigURL)
+	ct := c.contentTypes[episodeID]
+	c.mu.RUnlock()
+
+	if fallbackBase == "" && cfgStore != nil {
+		cfgStore.MaybeRefreshAsync()
+	}
+
+	localCtx := ctx
+	var localCancel context.CancelFunc
+	if remoteSC != nil {
+		budget := maxLocalBudgetWithRemote
+		if deadline, ok := ctx.Deadline(); ok {
+			if half := time.Until(deadline) / 2; half > 0 && half < budget {
+				budget = half
+			}
+		}
+		localCtx, localCancel = context.WithTimeout(ctx, budget)
+	}
+
+	cfg := cfgStore.Current()
+	pb, err := c.resolveLocalPlayback(localCtx, episodeID, ct, cfg)
+	if err != nil && localCtx.Err() == nil {
+		var gwErr *PlaybackGatewayError
+		if errors.As(err, &gwErr) && (fallbackBase == "" || cfgURL != "") && cfgStore != nil {
+			if newCfg, changed := cfgStore.RefreshOnFailure(localCtx); changed {
+				pb, err = c.resolveLocalPlayback(localCtx, episodeID, ct, newCfg)
+			}
+		}
+	}
+	if localCancel != nil {
+		localCancel()
+	}
+	if err == nil {
+		return pb, nil
+	}
+
+	if remoteSC != nil && ctx.Err() == nil &&
+		(shouldFallbackToRemoteSigner(err) || errors.Is(err, context.DeadlineExceeded)) {
+		if rpb, rerr := c.resolveRemotePlayback(ctx, remoteSC, episodeID); rerr == nil {
+			return rpb, nil
 		} else {
 			err = rerr
 		}
 	}
+	return Playback{}, err
+}
+
+func (c *Client) resolveRemotePlayback(ctx context.Context, remoteSC *sdk.Client, episodeID string) (Playback, error) {
+	pb, err := resolvePlaybackWith(ctx, remoteSC, episodeID)
 	if err != nil {
 		return Playback{}, err
 	}
-
 	out := mapPlayback(pb, episodeID)
 	if pb.Protected {
 		key, kerr := sdk.ContentKey(pb)
@@ -713,6 +951,7 @@ func mapSeriesDetail(m *model.Series) Series {
 		EpisodeCount:  m.EpisodeCount,
 		Finished:      finished,
 		ReleaseStatus: releaseStatus,
+		ContentType:   int(m.ContentType),
 	}
 
 	var actors []string
@@ -860,22 +1099,29 @@ func mapShortRank(page *model.ShortRanking) ShortRankPage {
 	}
 }
 
+// mapFilterRows maps 红果's 分类 rows, each led by its no-choice: 红果 names
+// a row by it, "全部主题", and lists no option for it, so one goes first,
+// or a choice once made could not be taken back (#55).
 func mapFilterRows(rows []model.FilterRow, genre string) []FilterRow {
 	out := make([]FilterRow, 0, len(rows))
 	for _, row := range rows {
-		opts := make([]FilterOption, 0, len(row.Options))
-		for i, opt := range row.Options {
-			selected := false
-			if row.Key == "genre" {
-				selected = opt.Value == genre
-			} else if i == 0 && opt.Value == "" {
-				selected = true
+		opts := make([]FilterOption, 0, len(row.Options)+1)
+		if len(row.Options) > 0 && row.Options[0].Value != "" {
+			name := row.Name
+			if !strings.HasPrefix(name, "全部") {
+				name = "全部" + name
 			}
-			opts = append(opts, FilterOption{
-				Name:     opt.Name,
-				Value:    opt.Value,
-				Selected: selected,
-			})
+			opts = append(opts, FilterOption{Name: name})
+		}
+		for _, opt := range row.Options {
+			opts = append(opts, FilterOption{Name: opt.Name, Value: opt.Value})
+		}
+		for i := range opts {
+			if row.Key == "genre" {
+				opts[i].Selected = opts[i].Value == genre
+			} else {
+				opts[i].Selected = i == 0 && opts[i].Value == ""
+			}
 		}
 		out = append(out, FilterRow{
 			Key:     row.Key,
@@ -952,6 +1198,7 @@ func mapNewReleasePage(page *model.NewReleasePage, reqDate string) NewReleasePag
 			EpisodeCount:  nr.EpisodeCount,
 			ReleaseStatus: releaseStatus,
 			Tags:          compactStrings(nr.Categories),
+			PublishAt:     nr.PublishAt,
 		})
 	}
 	return NewReleasePage{
