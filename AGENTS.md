@@ -25,7 +25,14 @@
 
 ## 已知问题 / 待办
 - 手机版只在云端模拟器验证过：iOS 模拟器播放正常；安卓模拟器软件渲染下卡顿、上滑/设置无响应，需真机确认。上游新模式（B 站、YouTube、人人、MyTV）在手机界面没适配。
-- `mobile/android-release.p12`（安卓手机版/电视版签名用）是早先直接提交进仓库的固定 keystore，公开可见；如需正式分发应换成 Actions Secrets（换 keystore 会导致已装 APK 无法覆盖安装）。
+- **安卓签名 keystore `mobile/android-release.p12`（已公开，待处理）**：2026-11-30 随手机版提交（7c3767f），给两个 APK 签名——手机版 `MyDouyin-android.apk`（`mygo.json` → `android.keystore`/`keyAlias=mydouyin`，CI 用环境变量 `MYGO_ANDROID_KEYSTORE_PASSWORD`）和电视版 `MyDouyin-android-tv.apk`（`mobile.yml` 的 android-tv 任务写 `tv/android/keystore.properties`，`storeFile=../../mobile/android-release.p12`）；`mobile-test.yml` 的安卓冒烟测试也用它。密码 `mydouyin` 明文写在工作流里。手机版不做应用内更新（`app.go` 里 `!isMobile` 才 `watchUpdates`），安卓用户靠下载新 APK 覆盖安装，**覆盖安装要求签名不变**；Windows 应用内更新用的是另一把 ed25519 更新密钥（不在仓库里），和这个 p12 无关。
+  - 现状（2026-12-04）：仓库公开、历史里有 p12、密码公开 → 任何人都能用同一签名做假 APK。Hark 的 GitHub 授权写不了 Actions Secrets，所以 **p12 仍被跟踪、CI 未改**（直接删文件会让 Mobile 构建失败）。
+  - 迁移到 Secret（不换钥匙，已装用户照常覆盖安装），需要有仓库管理员权限的人做：
+    1. 本机 `base64 -w0 mobile/android-release.p12`（macOS `base64 -i ... | tr -d '\n'`），在 Settings → Secrets and variables → Actions 新建 `ANDROID_KEYSTORE_BASE64`（上面输出）、`ANDROID_KEYSTORE_PASSWORD`（`mydouyin`，如以后换密码则同改）。或 `gh secret set ANDROID_KEYSTORE_BASE64 < <(base64 -w0 mobile/android-release.p12)`。
+    2. 在 `mobile.yml` 的 android、android-tv 任务和 `mobile-test.yml` 的 android 任务里，checkout 之后加一步：`echo "$KS" | base64 -d > mobile/android-release.p12`（`env: KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}`），并把 `MYGO_ANDROID_KEYSTORE_PASSWORD`、keystore.properties 里的 `mydouyin` 改成 `${{ secrets.ANDROID_KEYSTORE_PASSWORD }}`。路径不变，`mygo.json` 不用改。
+    3. 手动跑一次 Mobile，确认 APK 签名证书指纹不变（`apksigner verify --print-certs`，和旧 APK 对比 SHA-256）。
+    4. 确认通过后再 `git rm --cached mobile/android-release.p12`，`.gitignore` 加 `mobile/*.p12`、`*.jks`、`tv/android/keystore.properties`，提交。注意：这只阻止以后再提交，**历史里的副本和公开密码仍然有效**。
+  - 彻底消除风险只能换新 keystore（已装的手机版/电视版必须先卸载再装，本地数据会丢）或把仓库改私有/脱离 fork，这两件事由用户决定，代理不要自行做，也不要改写历史、删仓库。
 - 同步上游：`git remote add upstream https://github.com/margbug01/MyDouyin.git && git fetch upstream && git merge upstream/main`，保留上面的 fork 功能和 updates 更新源。
 
 ## 用户偏好
