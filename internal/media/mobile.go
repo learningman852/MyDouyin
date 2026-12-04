@@ -1,4 +1,4 @@
-//go:build ios || android
+//go:build (ios || android) && !tvcore
 
 // Phones play with the system's player through MyGo's videoplayer plugin:
 // AVPlayer on iOS, MediaPlayer on Android. Its view is a native view that

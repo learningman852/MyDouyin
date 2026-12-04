@@ -71,7 +71,7 @@ build() {
 	echo "==> $abi ($goarch, API $API)"
 	# 16 KB pages: Android 15+ devices load only 16 KB-aligned libraries.
 	CGO_ENABLED=1 GOOS=android GOARCH="$goarch" GOARM="$goarm" CC="$cc" \
-		"$GO" build -trimpath -buildmode=c-shared \
+		"$GO" build -trimpath -tags tvcore -buildmode=c-shared \
 		-ldflags "-s -w -extldflags=-Wl,-z,max-page-size=16384" \
 		-o "$so" ./cmd/tvcore
 	rm -f "$dir/libmydouyin_core.h"

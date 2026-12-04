@@ -1,4 +1,4 @@
-//go:build ios || android
+//go:build (ios || android) && !tvcore
 
 package media
 
