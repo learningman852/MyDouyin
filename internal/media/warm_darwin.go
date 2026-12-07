@@ -15,7 +15,8 @@ import (
 // Client) whose moov + initial bytes are cached in RAM. Its owner either
 // transfers it to Open/OpenContext or cancels it with Close.
 type WarmVideo struct {
-	asset objc.ID
+	asset         objc.ID
+	subtitleInput subtitleLocation
 
 	mu       sync.Mutex
 	looped   bool // a loopback route rather than an asset
@@ -42,7 +43,7 @@ func PreloadVideo(url string, headers map[string]string) *WarmVideo {
 	defer completed.Release()
 	keys := objc.ID(objc.GetClass("NSArray")).Send(sel("arrayWithObject:"), nsString("tracks"))
 	asset.Send(sel("loadValuesAsynchronouslyForKeys:completionHandler:"), keys, completed)
-	return &WarmVideo{asset: asset}
+	return &WarmVideo{asset: asset, subtitleInput: subtitleLocation{url, headers}}
 }
 
 func PreloadStream(ctx context.Context, source string, opts StreamOptions) *WarmVideo {
@@ -145,6 +146,7 @@ func (w *WarmVideo) OpenContext(ctx context.Context, native bool) (*Live, error)
 	}
 	l, err := openAsset(asset, true, !native)
 	if err == nil {
+		l.subtitleInput = w.subtitleInput
 		l.setLoudness(w.loudness, false)
 	}
 	return l, err

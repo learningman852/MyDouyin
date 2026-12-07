@@ -47,7 +47,18 @@ type biliMode struct {
 	lastReport map[int64]time.Time
 }
 
-type biliRef struct{ aid, cid int64 }
+// biliRef is what a report needs of a part: its aid and cid, and for a
+// Bangumi episode its season, ep id and season_type, which B站 keeps the
+// season's progress by.
+type biliRef struct {
+	aid, cid   int64
+	season, ep int64
+	seasonKind int
+}
+
+func pgcRef(s bili.PGCSeason, ep bili.PGCEpisode) biliRef {
+	return biliRef{aid: ep.AID, cid: ep.CID, season: s.SeasonID, ep: ep.EPID, seasonKind: s.Kind}
+}
 
 func newBiliMode(e *env) (adapter, error) {
 	cfg := bili.Config{ProfileDir: e.profileDir, Direct: true}
@@ -125,7 +136,7 @@ func (b *biliMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 		if !svc.LoggedIn() {
 			return FeedPage{}, ErrNeedLogin("登录哔哩哔哩后查看动态")
 		}
-		dp, derr := svc.DynamicVideos(ctx, q.Cursor)
+		dp, derr := svc.DynamicVideos(ctx, bili.DynamicQuery{Offset: q.Cursor})
 		if derr != nil {
 			return FeedPage{}, derr
 		}
@@ -372,7 +383,7 @@ func (b *biliMode) season(ctx context.Context, t biliTarget) (bili.PGCSeason, er
 		b.refs = map[int64]biliRef{}
 	}
 	for _, ep := range s.Episodes {
-		b.refs[ep.EPID] = biliRef{aid: ep.AID, cid: ep.CID}
+		b.refs[ep.EPID] = pgcRef(s, ep)
 	}
 	b.mu.Unlock()
 	return s, nil
@@ -926,7 +937,7 @@ func (b *biliMode) playLive(ctx context.Context, scope *PlayScope, room int64, r
 	return s, nil
 }
 
-func (b *biliMode) LiveDanmaku(ctx context.Context, roomID string, send func(DanmakuItem)) error {
+func (b *biliMode) LiveDanmaku(ctx context.Context, roomID string, connected func(), send func(DanmakuItem)) error {
 	room, _ := strconv.ParseInt(roomID, 10, 64)
 	if room <= 0 {
 		return errBadRequest("缺少 roomId")
@@ -939,6 +950,7 @@ func (b *biliMode) LiveDanmaku(ctx context.Context, roomID string, send func(Dan
 	if err != nil {
 		return err
 	}
+	connected()
 	<-ctx.Done()
 	stop()
 	return nil
@@ -1132,8 +1144,7 @@ func (b *biliMode) Report(ctx context.Context, r ProgressReport) error {
 				return err
 			}
 			if r.EpisodeIndex >= 0 && r.EpisodeIndex < len(s.Episodes) {
-				ep := s.Episodes[r.EpisodeIndex]
-				ref = biliRef{aid: ep.AID, cid: ep.CID}
+				ref = pgcRef(s, s.Episodes[r.EpisodeIndex])
 			}
 		}
 	}
@@ -1149,7 +1160,11 @@ func (b *biliMode) Report(ctx context.Context, r ProgressReport) error {
 	}
 	b.lastReport[ref.cid] = now
 	b.mu.Unlock()
-	return svc.ReportProgress(ctx, ref.aid, ref.cid, time.Duration(r.PositionSec)*time.Second)
+	return svc.ReportProgress(ctx, bili.WatchProgress{
+		AID: ref.aid, CID: ref.cid, SeasonID: ref.season, EPID: ref.ep, Kind: ref.seasonKind,
+		Progress: time.Duration(r.PositionSec) * time.Second,
+		Duration: time.Duration(r.DurationSec) * time.Second,
+	})
 }
 
 func (b *biliMode) Image(ctx context.Context, raw string) ([]byte, string, bool, error) {

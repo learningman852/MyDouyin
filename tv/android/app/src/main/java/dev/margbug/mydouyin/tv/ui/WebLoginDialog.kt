@@ -2,6 +2,7 @@ package dev.margbug.mydouyin.tv.ui
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.os.Build
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -37,6 +38,13 @@ import androidx.tv.material3.Text
 import dev.margbug.mydouyin.tv.core.DESKTOP_CHROME_USER_AGENT
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 
+/**
+ * Shown when the page leaves the site. Google/Facebook/Apple/LINE sign-in opens a popup that answers through
+ * `window.opener`, which a single in-app WebView cannot host (and Google and Facebook refuse WebViews), so the
+ * popup stays blocked and the user is pointed at the entries that work in place (#249).
+ */
+private const val OFF_SITE_LOGIN = "这里打不开 Google、Facebook、Apple 等第三方账号登录，请改用手机号、邮箱、用户名或扫码登录。"
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun WebLoginDialog(vm: AppViewModel) {
@@ -51,7 +59,16 @@ fun WebLoginDialog(vm: AppViewModel) {
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text("登录 ${vm.modeInfo(site.mode).label}", style = MaterialTheme.typography.titleLarge, color = TvColors.text)
-                Text("请在网页中登录并完成验证，然后点「完成登录」。", style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim)
+                Text(
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                        // Android 5.1's system WebView is too old for some login pages (#144).
+                        "这台电视的系统较老，网页可能打不开；打不开时请改用扫码或「桌面伴侣」登录。"
+                    } else {
+                        "请在网页中登录并完成验证，然后点「完成登录」。"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TvColors.textDim,
+                )
                 AndroidView<View>(
                     factory = { context ->
                         val view = try {
@@ -76,14 +93,21 @@ fun WebLoginDialog(vm: AppViewModel) {
                             webViewClient = object : WebViewClient() {
                                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                                     if (!request.isForMainFrame || site.allowsNavigation(request.url.toString())) return false
-                                    pageError = "请使用本站提供的登录方式。"
+                                    pageError = OFF_SITE_LOGIN
+                                    return true
+                                }
+
+                                @Suppress("OVERRIDE_DEPRECATION")
+                                override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
+                                    if (site.allowsNavigation(url)) return false
+                                    pageError = OFF_SITE_LOGIN
                                     return true
                                 }
 
                                 override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                                     if (!site.allowsNavigation(url)) {
                                         view.stopLoading()
-                                        pageError = "请使用本站提供的登录方式。"
+                                        pageError = OFF_SITE_LOGIN
                                     } else {
                                         pageError = ""
                                     }
@@ -91,6 +115,13 @@ fun WebLoginDialog(vm: AppViewModel) {
 
                                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                                     if (request.isForMainFrame) pageError = "登录页打不开，请关闭后重试。"
+                                }
+
+                                @Suppress("OVERRIDE_DEPRECATION")
+                                override fun onReceivedError(view: WebView, code: Int, description: String?, failingUrl: String?) {
+                                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                                        pageError = "登录页打不开，请关闭后重试。"
+                                    }
                                 }
                             }
                             loadUrl(site.loginUrl)

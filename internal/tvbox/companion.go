@@ -7,6 +7,8 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"debug/macho"
+	"debug/pe"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -72,6 +74,7 @@ type companion struct {
 	detected    bool
 	proc        *companionProc
 	starting    chan struct{} // closed when the in-flight launch finishes
+	installing  chan struct{} // closed when the engine directory is replaced
 	extHealthy  bool          // external server answered /health
 
 	idleTimeout  time.Duration
@@ -118,6 +121,59 @@ func (c *Client) companion() *companion {
 		}
 	})
 	return c.comp
+}
+
+// LoopbackRelaySegment is where an external engine on another machine relays
+// its loopback URLs: <engine>/_loopback/<port>/<path>. It matches
+// companion.LoopbackSegment, the paired desktop's side.
+const LoopbackRelaySegment = "_loopback"
+
+// relayURL is where to send a request for u, a loopback http URL, when the
+// configured external engine runs on another machine: there a loopback URL
+// the engine handed out names that machine, not this one (#298). It is nil
+// for any other URL, or with a local or loopback engine.
+func (m *companion) relayURL(u *url.URL) *url.URL {
+	port, ok := loopbackPort(u)
+	if !ok {
+		return nil
+	}
+	m.mu.Lock()
+	base := m.externalURL
+	m.mu.Unlock()
+	b, err := url.Parse(base)
+	if base == "" || err != nil || isLoopbackHost(b.Hostname()) {
+		return nil
+	}
+	rel := LoopbackRelaySegment + "/" + port + u.EscapedPath()
+	if u.RawQuery != "" {
+		rel += "?" + u.RawQuery
+	}
+	out, err := url.Parse(strings.TrimRight(base, "/") + "/" + rel)
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
+// LoopbackPort is the port of raw, a loopback http URL: an address a site or
+// engine handed out for a service on the machine the engine runs on. ok is
+// false for any other URL.
+func LoopbackPort(raw string) (port string, ok bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", false
+	}
+	return loopbackPort(u)
+}
+
+func loopbackPort(u *url.URL) (string, bool) {
+	if u == nil || u.Scheme != "http" || !isLoopbackHost(u.Hostname()) {
+		return "", false
+	}
+	if p := u.Port(); p != "" {
+		return p, true
+	}
+	return "80", true
 }
 
 // companionReady reports whether type-3 sites can run: an engine is installed
@@ -354,6 +410,15 @@ func (m *companion) acquire(ctx context.Context) (string, func(), error) {
 	noop := func() {}
 	for {
 		m.mu.Lock()
+		if ch := m.installing; ch != nil {
+			m.mu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return "", noop, ctx.Err()
+			}
+		}
 		if !m.detected {
 			m.detectLocked()
 		}
@@ -807,10 +872,16 @@ func spiderError(site Site, method string, rep spiderReply) error {
 		msg += "（" + d + "）"
 	}
 	if rep.Stage == "interaction" {
-		return fmt.Errorf("tvbox: %s 需要先完成交互操作（如扫码登录或网页验证）：%s", site.Name, msg)
+		return interactionError{fmt.Errorf("tvbox: %s 需要先完成交互操作（如扫码登录或网页验证）：%s", site.Name, msg)}
 	}
 	return fmt.Errorf("tvbox: %s 的 T3 爬虫 %s 失败：%s", site.Name, method, msg)
 }
+
+// interactionError is a spider that gave up waiting for the user: a QR code
+// to scan or a page to verify, which the engine's /ui/events shows.
+type interactionError struct{ error }
+
+func (interactionError) Is(target error) bool { return target == ErrNeedInteraction }
 
 func (c *Client) cancelSpider(base, rpcID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), companionCancelWait)
@@ -842,15 +913,32 @@ func (c *Client) officialEngine(ctx context.Context) (enginePackage, error) {
 	if err != nil {
 		return enginePackage{}, fmt.Errorf("tvbox: 读取安卓源引擎下载信息失败：%w", err)
 	}
+	return parseEnginePackage(data, runtime.GOOS+"-"+runtime.GOARCH)
+}
+
+// CompanionDownloadURL returns the same package URL used by one-click install.
+func (c *Client) CompanionDownloadURL(ctx context.Context) (string, error) {
+	p, err := c.officialEngine(ctx)
+	return p.URL, err
+}
+
+func parseEnginePackage(data []byte, platform string) (enginePackage, error) {
 	var m struct {
 		Packages map[string]enginePackage `json:"packages"`
 	}
 	if err := json.Unmarshal(data, &m); err != nil {
 		return enginePackage{}, fmt.Errorf("tvbox: 安卓源引擎下载信息有误：%w", err)
 	}
-	p, ok := m.Packages[runtime.GOOS+"-"+runtime.GOARCH]
-	if !ok || !isHTTP(p.URL) || len(p.SHA256) != sha256.Size*2 {
-		return enginePackage{}, fmt.Errorf("tvbox: 暂时没有适用于 %s/%s 的安卓源引擎安装包", runtime.GOOS, runtime.GOARCH)
+	p, ok := m.Packages[platform]
+	if !ok {
+		return enginePackage{}, fmt.Errorf("tvbox: 暂时没有适用于 %s 的安卓源引擎安装包", platform)
+	}
+	u, err := url.Parse(p.URL)
+	if err != nil || !isHTTP(p.URL) || u.Hostname() == "" || u.User != nil {
+		return enginePackage{}, errors.New("tvbox: 安卓源引擎下载地址无效")
+	}
+	if sum, err := hex.DecodeString(p.SHA256); err != nil || len(sum) != sha256.Size {
+		return enginePackage{}, errors.New("tvbox: 安卓源引擎下载校验值无效")
 	}
 	return p, nil
 }
@@ -862,11 +950,8 @@ func (c *Client) officialEngine(ctx context.Context) (enginePackage, error) {
 func (c *Client) InstallCompanion(ctx context.Context, source string, onProgress func(done, total int64)) (CompanionStatus, error) {
 	m := c.companion()
 	m.mu.Lock()
-	target := m.engineDir
+	target := m.resolvedDirLocked()
 	m.mu.Unlock()
-	if target == "" && c.cfg.ProfileDir != "" {
-		target = filepath.Join(c.cfg.ProfileDir, "engine")
-	}
 	if target == "" {
 		return c.CompanionStatus(), errors.New("tvbox: 没有可用的 T3 引擎安装目录")
 	}
@@ -913,9 +998,26 @@ func (c *Client) InstallCompanion(ctx context.Context, source string, onProgress
 	if err := unpackEngine(zipPath, staging); err != nil {
 		return c.CompanionStatus(), err
 	}
-	if fi, err := os.Stat(filepath.Join(staging, companionJar)); err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
-		return c.CompanionStatus(), fmt.Errorf("tvbox: 安装包里没有 %s", companionJar)
+	if err := validateEngine(staging); err != nil {
+		return c.CompanionStatus(), err
 	}
+	if err := ctx.Err(); err != nil {
+		return c.CompanionStatus(), err
+	}
+
+	m.mu.Lock()
+	if m.installing != nil || m.resolvedDirLocked() != target {
+		m.mu.Unlock()
+		return c.CompanionStatus(), errors.New("tvbox: 引擎正在安装或安装目录已更改，请重试")
+	}
+	m.installing = make(chan struct{})
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		close(m.installing)
+		m.installing = nil
+		m.mu.Unlock()
+	}()
 
 	if err := c.StopCompanion(); err != nil {
 		return c.CompanionStatus(), err
@@ -938,7 +1040,9 @@ func (c *Client) InstallCompanion(ctx context.Context, source string, onProgress
 	}
 	if err := os.Rename(staging, target); err != nil {
 		if old != "" {
-			_ = os.Rename(old, target)
+			if restoreErr := os.Rename(old, target); restoreErr != nil {
+				return c.CompanionStatus(), fmt.Errorf("tvbox: 无法写入引擎目录：%w；旧引擎保留在 %s，恢复失败：%v", err, old, restoreErr)
+			}
 		}
 		return c.CompanionStatus(), fmt.Errorf("tvbox: 无法写入引擎目录：%w", err)
 	}
@@ -1002,6 +1106,13 @@ func (c *Client) downloadTo(ctx context.Context, src string, w io.Writer, onProg
 // skipping symlinks, and dropping a single shared top-level folder that holds
 // companion-service.jar.
 func unpackEngine(zipPath, dst string) error {
+	fi, err := os.Stat(zipPath)
+	if err != nil {
+		return fmt.Errorf("tvbox: 无法读取引擎安装包：%w", err)
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > maxCompanionZipBytes {
+		return errors.New("tvbox: 请选择不超过 1 GB 的引擎 ZIP 安装包")
+	}
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return fmt.Errorf("tvbox: 无法打开引擎安装包：%w", err)
@@ -1029,7 +1140,11 @@ func unpackEngine(zipPath, dst string) error {
 		if name == "" || name == "." || f.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		out := filepath.Join(dst, filepath.FromSlash(name))
+		localName, err := filepath.Localize(name)
+		if err != nil {
+			return fmt.Errorf("tvbox: 安装包包含非法路径 %q", f.Name)
+		}
+		out := filepath.Join(dst, localName)
 		if f.FileInfo().IsDir() {
 			if err := os.MkdirAll(out, 0o755); err != nil {
 				return err
@@ -1046,6 +1161,91 @@ func unpackEngine(zipPath, dst string) error {
 		written += n
 	}
 	return nil
+}
+
+// validateEngine checks the launcher JAR and any bundled JVM before stopping
+// or replacing the existing engine. Archives can also rely on a system JRE.
+func validateEngine(dir string) error {
+	jar, err := zip.OpenReader(filepath.Join(dir, companionJar))
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("tvbox: 安装包里没有 %s", companionJar)
+	}
+	if err != nil {
+		return fmt.Errorf("tvbox: %s 不是有效的 JAR：%w", companionJar, err)
+	}
+	defer jar.Close()
+	manifest, err := jar.Open("META-INF/MANIFEST.MF")
+	if err != nil {
+		return fmt.Errorf("tvbox: %s 缺少启动清单", companionJar)
+	}
+	defer manifest.Close()
+	var mainClass string
+	scan := bufio.NewScanner(io.LimitReader(manifest, 64<<10))
+	for scan.Scan() && scan.Text() != "" {
+		if value, ok := strings.CutPrefix(scan.Text(), "Main-Class: "); ok {
+			mainClass = strings.TrimSpace(value)
+			break
+		}
+	}
+	entry, err := jar.Open(strings.ReplaceAll(mainClass, ".", "/") + ".class")
+	if mainClass == "" || err != nil {
+		return fmt.Errorf("tvbox: %s 缺少启动类", companionJar)
+	}
+	entry.Close()
+	for _, subdir := range []string{"jre", "runtime"} {
+		for _, exe := range []string{"java", "java.exe"} {
+			bin := filepath.Join(dir, subdir, "bin", exe)
+			if _, err := os.Stat(bin); errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if !engineJavaMatchesPlatform(bin, exe) {
+				return fmt.Errorf("tvbox: 安装包自带的 Java 无法在 %s-%s 上运行，请下载适用于本机的安装包", runtime.GOOS, runtime.GOARCH)
+			}
+		}
+	}
+	return nil
+}
+
+func engineJavaMatchesPlatform(bin, name string) bool {
+	if !isExecutable(bin) {
+		return false
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		if name != "java" {
+			return false
+		}
+		cpu := macho.CpuArm64
+		if runtime.GOARCH == "amd64" {
+			cpu = macho.CpuAmd64
+		}
+		if f, err := macho.Open(bin); err == nil {
+			defer f.Close()
+			return f.Cpu == cpu
+		}
+		if f, err := macho.OpenFat(bin); err == nil {
+			defer f.Close()
+			for _, arch := range f.Arches {
+				if arch.Cpu == cpu {
+					return true
+				}
+			}
+		}
+		return false
+	case "windows":
+		if name != "java.exe" {
+			return false
+		}
+		f, err := pe.Open(bin)
+		if err != nil {
+			return false
+		}
+		defer f.Close()
+		return (runtime.GOARCH == "amd64" && f.Machine == pe.IMAGE_FILE_MACHINE_AMD64) ||
+			(runtime.GOARCH == "arm64" && f.Machine == pe.IMAGE_FILE_MACHINE_ARM64)
+	default:
+		return name == "java"
+	}
 }
 
 // sharedTopDir returns "dir/" when every entry lives under one top-level dir

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -237,5 +238,131 @@ func TestEscapeClosesStagePopovers(t *testing.T) {
 				t.Fatalf("escape navigated back while closing %s popover: pages=%d", tc.name, len(a.pages))
 			}
 		})
+	}
+}
+
+// #143: with 沉浸播放 turned off in the settings, the overlays stay up as on
+// douyin.com instead of fading while the video plays, and stay off after a
+// restart.
+func TestControlsStayWithImmersiveOff(t *testing.T) {
+	t.Parallel()
+	file := filepath.Join(t.TempDir(), "settings.json")
+	p := stub("推荐", 1)
+	p.list[0].v.Duration = 60 * time.Second
+	a := withRoots(&app{pages: []*page{p}})
+	a.loadSettings(file)
+	tt := newTester(a)
+	if err := tt.Click("设置"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("沉浸播放开关"); err != nil {
+		t.Fatalf("play settings missing 沉浸播放: %v", err)
+	}
+	a.settingsOpen = false
+	tt.Frame()
+
+	bar, ok := tt.Find("进度")
+	if !ok {
+		t.Fatal("controls should show initially")
+	}
+	tt.Move(bar.X+bar.W/2, bar.Y-200)
+	tt.Advance(controlsHideAfter + 500*time.Millisecond)
+	tt.Frame()
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	for _, name := range []string{"进度", "@作者", "听抖音"} {
+		if _, ok := tt.Find(name); !ok {
+			t.Fatalf("immersive off: %s should stay visible past the timeout", name)
+		}
+	}
+	if tt.Cursor() == ui.CursorNone {
+		t.Fatal("immersive off: cursor should stay visible")
+	}
+
+	flushTestSettings(t, a)
+	reloaded := &app{}
+	reloaded.loadSettings(file)
+	if !reloaded.keepOverlay {
+		t.Fatal("reloaded settings lost 沉浸播放 off")
+	}
+}
+
+// #247: 清屏模式 can be toggled in 设置 → 播放 or with J, persists across
+// restarts, immediately hides overlays and the bottom controls bar even when
+// 沉浸播放 is off, and keeps the bar hidden across video switches until the
+// pointer moves or hovers the bottom edge.
+func TestClearScreenPurePictureAndSetting(t *testing.T) {
+	t.Parallel()
+	file := filepath.Join(t.TempDir(), "settings.json")
+	p := stub("推荐", 2)
+	p.list[0].v.Duration = 60 * time.Second
+	p.list[0].v.Desc = "纯画面第一条"
+	p.list[1].v.Duration = 60 * time.Second
+	p.list[1].v.Desc = "纯画面第二条"
+	a := withRoots(&app{pages: []*page{p}})
+	a.loadSettings(file)
+	a.keepOverlay = true // even with 沉浸播放 off, 清屏模式 must hide overlays
+	tt := newTester(a)
+
+	// Toggle 清屏模式 on with J (清屏 now lives on the player bar and J shortcut).
+	tt.Frame()
+	tt.Key(0, ui.KeyJ)
+	tt.Frame()
+	if !a.clear {
+		t.Fatal("J did not enable clear screen")
+	}
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	for _, name := range []string{"进度", "@作者", "纯画面第一条", "听抖音"} {
+		if _, ok := tt.Find(name); ok {
+			t.Fatalf("clear screen enabled: %s should be hidden", name)
+		}
+	}
+
+	// Switching to the next video keeps pure picture without flashing the controls bar.
+	a.step(1)
+	tt.Frame()
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	for _, name := range []string{"进度", "@作者", "纯画面第二条", "听抖音"} {
+		if _, ok := tt.Find(name); ok {
+			t.Fatalf("after video switch in clear screen: %s should stay hidden", name)
+		}
+	}
+
+	// Persists across restart and starts cleanly with no controls bar shown.
+	flushTestSettings(t, a)
+	p2 := stub("推荐", 2)
+	p2.list[0].v.Duration = 60 * time.Second
+	p2.list[0].v.Desc = "重启后第一条"
+	reloaded := withRoots(&app{pages: []*page{p2}})
+	reloaded.loadSettings(file)
+	if !reloaded.clear {
+		t.Fatal("reloaded settings lost clearScreen")
+	}
+	tt2 := newTester(reloaded)
+	tt2.Frame()
+	for _, name := range []string{"进度", "@作者", "重启后第一条", "听抖音"} {
+		if _, ok := tt2.Find(name); ok {
+			t.Fatalf("reloaded in clear screen: %s should stay hidden on startup", name)
+		}
+	}
+
+	// Pressing J toggles clear screen off and restores overlays immediately.
+	tt2.Key(0, ui.KeyJ)
+	tt2.Frame()
+	if reloaded.clear {
+		t.Fatal("pressing J did not turn off clear screen")
+	}
+	tt2.Key(0, ui.KeyJ)
+	tt2.Frame()
+	tt2.Advance(250 * time.Millisecond)
+	tt2.Frame()
+	if !reloaded.clear {
+		t.Fatal("pressing J again did not turn on clear screen")
+	}
+	if _, ok := tt2.Find("进度"); ok {
+		t.Fatal("pressing J on: controls bar should hide immediately")
 	}
 }

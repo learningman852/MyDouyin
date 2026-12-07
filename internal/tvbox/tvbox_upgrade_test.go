@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"douyin/internal/netproxy"
+
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
@@ -854,6 +856,39 @@ func TestMediaClientDirectFirstAndProxyFallback(t *testing.T) {
 	}
 }
 
+func TestLiveMediaClientUsesSystemProxyBeforeDirect(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.String() != "http://live.example/stream.ts" || r.Header.Get("User-Agent") != "test-player" {
+			t.Errorf("proxy request: %s, UA %q", r.URL, r.Header.Get("User-Agent"))
+		}
+		w.Header().Set("Content-Type", "video/mp2t")
+		io.WriteString(w, "test transport stream")
+	}))
+	defer proxy.Close()
+	if err := netproxy.SetRuntimeSystemProxy(proxy.URL); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = netproxy.SetRuntimeSystemProxy("") })
+	c := New(Config{UserAgent: "test-player"})
+	c.directTr.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+		t.Errorf("attempted a direct connection to %s before trying the system proxy", addr)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://live.example/stream.ts", nil)
+	resp, err := c.LiveMediaClient().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || string(body) != "test transport stream" {
+		t.Fatalf("body %q, err %v", body, err)
+	}
+}
+
 func TestMediaClientSendsTVBoxUAWhenSiteGivesNone(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -929,7 +964,7 @@ func TestPlayEncodesRawMediaPaths(t *testing.T) {
 			t.Errorf("safeMediaURL(%q) = %q, want %q", raw, got, want)
 		}
 	}
-	if chs := parseLiveTXT("央视,http://live/CCTV1 高清.m3u8$线路1#rtmp://r/央视", nil); len(chs) != 1 ||
+	if chs := parseLiveTXT("央视,http://live/CCTV1 高清.m3u8$线路1#rtmp://r/央视", nil, true); len(chs) != 1 ||
 		!reflect.DeepEqual(chs[0].URLs, []string{"http://live/CCTV1%20%E9%AB%98%E6%B8%85.m3u8", "rtmp://r/央视"}) {
 		t.Fatalf("live txt = %+v", chs)
 	}

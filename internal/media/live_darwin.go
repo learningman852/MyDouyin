@@ -74,12 +74,20 @@ const (
 // AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate
 const waitingToPlay = 1
 
+// maxRateUnready is the fastest rate played before AVPlayer can show it.
+// Past 2× AVPlayer must wait until the item is ready and a video layer or
+// pixel output is attached. Handed 2.5× or 3× before then, as the next
+// episode of an autoplay was, the sound played on at that rate while the
+// picture kept its first frame until a seek set the rate again (#195).
+const maxRateUnready = 2
+
 // Live plays HLS or an on-demand video with AVPlayer, which plays its
 // sound itself, and hands its pictures to ui.VideoPlayer as they come due:
 // both follow AVPlayer's clock, so they keep together.
 type Live struct {
 	player, item, out objc.ID
 	release           func()
+	subtitleInput     subtitleLocation
 
 	mu       sync.Mutex // Close against a Next on the player's goroutine
 	closed   bool
@@ -88,6 +96,8 @@ type Live struct {
 	tuned    bool // the buffer suits the length and size, known once the item is ready
 	paused   bool
 	speed    float32
+	capped   bool // playing at maxRateUnready until the item is ready and shown
+	layered  bool // an AVPlayerLayer shows the video
 	seekDone *atomic.Bool
 	frame    *image.RGBA
 
@@ -185,15 +195,62 @@ func openStreamOptions(ctx context.Context, url string, opts StreamOptions, vod,
 	if err != nil {
 		return nil, err
 	}
-	l, err := openStream(proxyURL, nil, vod, pixels)
+	var l *Live
+	if r := localProxy.routeOf(proxyURL); opts.FastRates && vod && r != nil && r.dash != nil && r.dash.mode == dashModeSplitFMP4 {
+		if l, err = openDASH(proxyURL, r.dash, pixels); err != nil {
+			VideoDiagf("DASH composition: %v; playing it as HLS", err)
+		}
+	}
+	if l == nil {
+		l, err = openStream(proxyURL, nil, vod, pixels)
+	}
 	if err != nil {
 		release()
 		return nil, err
 	}
 	l.release = release
+	// A DASH composition keeps the levelling it had as HLS: no tap.
 	l.setLoudness(opts, urlExt(proxyURL, "") == ".m3u8")
 	probe.attach(l)
 	return l, nil
+}
+
+// openDASH plays the DASH stream the proxy serves at proxyURL from its two
+// tracks, each served whole as a file, joined in a composition. AVPlayer
+// plays an HLS item without an I-frame playlist no faster than 2×: at 2.5×
+// or 3× it stops, and each restart shows one more picture (#284). A
+// composition of files plays at any rate, every picture, but AVFoundation
+// reads a fragmented track to its end before it gives it: 114 MB and 9 s
+// for a 31-minute 480P video (#303), hence only for StreamOptions.FastRates.
+func openDASH(proxyURL string, p *dashPlan, pixels bool) (*Live, error) {
+	defer autorelease()()
+	base := proxyURL[:strings.LastIndexByte(proxyURL, '/')+1]
+	comp := objc.ID(objc.GetClass("AVMutableComposition")).Send(sel("composition"))
+	tracks := [][2]string{{dashVideoFile, "vide"}}
+	if p.audio != nil {
+		tracks = append(tracks, [2]string{dashAudioFile, "soun"})
+	}
+	for _, t := range tracks {
+		asset, err := videoAsset(base+t[0], nil)
+		if err != nil {
+			return nil, err
+		}
+		// Loads the track from the file head the proxy already holds.
+		src := asset.Send(sel("tracksWithMediaType:"), nsString(t[1])).Send(sel("firstObject"))
+		if src == 0 {
+			return nil, fmt.Errorf("media: DASH %s has no %s track", t[0], t[1])
+		}
+		r := objc.Send[cmTimeRange](src, sel("timeRange"))
+		dst := comp.Send(sel("addMutableTrackWithMediaType:preferredTrackID:"), nsString(t[1]), int32(0))
+		if dst == 0 || !objc.Send[bool](dst, sel("insertTimeRange:ofTrack:atTime:error:"), r, src, r.Start, unsafe.Pointer(nil)) {
+			return nil, fmt.Errorf("media: DASH %s does not go in a composition", t[0])
+		}
+	}
+	l, err := openAsset(comp, true, pixels)
+	if err == nil {
+		l.subtitleInput = subtitleLocation{proxyURL, nil} // subtitles read the HLS
+	}
+	return l, err
 }
 
 func openStream(url string, headers map[string]string, vod, pixels bool) (*Live, error) {
@@ -205,6 +262,7 @@ func openStream(url string, headers map[string]string, vod, pixels bool) (*Live,
 	l, err := openAsset(asset, vod, pixels)
 	if err == nil {
 		l.hls = urlExt(url, "") == ".m3u8"
+		l.subtitleInput = subtitleLocation{url, headers}
 	}
 	return l, err
 }
@@ -269,10 +327,23 @@ func (l *Live) Play() {
 	if !l.closed && (l.vod || l.paused) {
 		l.paused = false
 		if l.seekDone == nil {
-			l.player.Send(sel("setRate:"), l.speed)
+			l.setRateLocked()
 		}
 	}
 }
+
+// setRateLocked plays at l.speed, or at maxRateUnready while the item is
+// not ready or nothing shows its video, which poll, NewLayer and UsePixels
+// raise once both hold.
+func (l *Live) setRateLocked() {
+	rate := l.speed
+	l.capped = rate > maxRateUnready && (objc.Send[int](l.item, sel("status")) != 1 || l.out == 0 && !l.layered)
+	if l.capped {
+		rate = maxRateUnready
+	}
+	l.player.Send(sel("setRate:"), rate)
+}
+
 func (l *Live) Pause() {
 	defer autorelease()()
 	l.mu.Lock()
@@ -289,7 +360,7 @@ func (l *Live) SetSpeed(speed float64) {
 	defer l.mu.Unlock()
 	l.speed = float32(speed)
 	if !l.closed && !l.paused && l.seekDone == nil {
-		l.player.Send(sel("setRate:"), l.speed)
+		l.setRateLocked()
 	}
 }
 
@@ -504,8 +575,11 @@ func (l *Live) poll(deadline *time.Time) (ui.VideoFrame, error, bool) {
 	if l.seekDone != nil && l.seekDone.Load() {
 		l.seekDone = nil
 		if !l.paused {
-			l.player.Send(sel("setRate:"), l.speed)
+			l.setRateLocked()
 		}
+	}
+	if l.capped && status == 1 && (l.out != 0 || l.layered) && !l.paused && l.seekDone == nil {
+		l.setRateLocked()
 	}
 	at := objc.Send[cmTime](l.player, sel("currentTime"))
 	if l.vod && !l.paused && l.seekDone == nil {
@@ -520,7 +594,7 @@ func (l *Live) poll(deadline *time.Time) (ui.VideoFrame, error, bool) {
 		// again. A long one waiting for its buffer is left to wait.
 		if status == 1 && objc.Send[float32](l.player, sel("rate")) == 0 &&
 			objc.Send[int](l.player, sel("timeControlStatus")) != waitingToPlay {
-			l.player.Send(sel("setRate:"), l.speed)
+			l.setRateLocked()
 		}
 	}
 	if l.paused {

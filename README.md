@@ -20,15 +20,15 @@
 
 **开源原生七合一视频桌面客户端（macOS / Windows）**
 
-**MyDouyin** 是基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建的轻量原生桌面软件，在一个窗口内集成 **抖音（MyDouyin）**、**红果短剧（MyHongguo）**、**TikTok（MyTikTok）**、**哔哩哔哩（MyBili）**、**YouTube（MyYouTube）**、**人人视频（MyRenren）** 与 **TVBox 影视（MyTV）** 七种模式，原生支持 **macOS（Apple Silicon / Intel）** 与 **Windows 10/11（x64）**。无需 Electron、无需安卓模拟器、无需额外安装 FFmpeg、Node/Deno 或 yt-dlp，打开即可通过系统硬件解码观看六大平台内容，以及你自己添加的 TVBox 订阅、OpenList / WebDAV 网盘与直播源。国内平台直连，海外平台走代理，互不干扰。
+**MyDouyin** 是基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建的轻量原生桌面软件，在一个窗口内集成 **抖音（MyDouyin）**、**红果短剧（MyHongguo）**、**TikTok（MyTikTok）**、**哔哩哔哩（MyBili）**、**YouTube（MyYouTube）**、**人人视频（MyRenren）** 与 **TVBox 影视（MyTV）** 七种模式，原生支持 **macOS 13 Ventura 及以上（Apple Silicon / Intel）** 与 **Windows 10/11（x64）**。无需 Electron、无需安卓模拟器、无需额外安装 FFmpeg、Node/Deno 或 yt-dlp，打开即可通过系统硬件解码观看六大平台内容，以及你自己添加的 TVBox 订阅、OpenList / WebDAV 网盘与直播源。国内平台直连，海外平台走代理，互不干扰。
 
 **简体中文** · [English](README.en.md)
 
-[![最新版本](https://img.shields.io/github/v/release/margbug01/MyDouyin?style=flat-square&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=fe2c55)](https://github.com/margbug01/MyDouyin/releases/latest) ![macOS Apple Silicon | Intel](https://img.shields.io/badge/macOS-Apple%20Silicon%20%7C%20Intel-111111?style=flat-square&logo=apple&logoColor=white) ![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078d4?style=flat-square) ![Go + MyGo](https://img.shields.io/badge/Go-MyGo%20Native-00add8?style=flat-square&logo=go&logoColor=white) [![Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-2563eb?style=flat-square)](LICENSE)
+[![最新版本](https://img.shields.io/github/v/release/margbug01/MyDouyin?style=flat-square&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=fe2c55)](https://github.com/margbug01/MyDouyin/releases/latest) ![macOS 13+ Apple Silicon | Intel](https://img.shields.io/badge/macOS%2013%2B-Apple%20Silicon%20%7C%20Intel-111111?style=flat-square&logo=apple&logoColor=white) ![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078d4?style=flat-square) ![Go + MyGo](https://img.shields.io/badge/Go-MyGo%20Native-00add8?style=flat-square&logo=go&logoColor=white) [![Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-2563eb?style=flat-square)](LICENSE)
 
 [![Listed on Awesome MyGo](https://awesomemygo.dev/badge.svg)](https://awesomemygo.dev/apps/mydouyin)
 
-**[下载最新版](https://github.com/margbug01/MyDouyin/releases/latest)** · [产品定义](#mydouyin-七模式桌面客户端是什么) · [对比传统方案](#为什么用-mydouyin-替代网页版electron-客户端或安卓模拟器) · [抖音](#抖音模式mydouyin引力场原生播放直播与评论) · [红果短剧](#红果短剧模式myhongguo电脑端免登录看免费短剧与漫剧) · [TikTok](#tiktok-模式mytiktokfor-you多语言字幕翻译直播与海外代理) · [哔哩哔哩](#哔哩哔哩模式mybili视频番剧分段弹幕直播与扫码登录) · [YouTube](#youtube-模式myyoutube纯-go-sabr-播放中英双语字幕与一键授权) · [人人视频](#人人视频模式myrenren美剧韩剧电影弹幕与原生续播) · [TVBox 影视](#影视模式mytvtvbox-订阅网盘直播与投屏) · [性能实测](#实测性能与资源占用数据) · [安装指南](#如何在-macos-与-windows-上安装与更新) · [常见问题](#常见问题faq)
+**[下载最新版](https://github.com/margbug01/MyDouyin/releases/latest)** · [产品定义](#mydouyin-七模式桌面客户端是什么) · [对比传统方案](#为什么用-mydouyin-替代网页版electron-客户端或安卓模拟器) · [抖音](#抖音模式mydouyin引力场原生播放直播与评论) · [红果短剧](#红果短剧模式myhongguo电脑端免登录看免费短剧与漫剧) · [TikTok](#tiktok-模式mytiktokfor-you多语言字幕翻译直播与海外代理) · [哔哩哔哩](#哔哩哔哩模式mybili视频番剧分段弹幕直播与扫码登录) · [YouTube](#youtube-模式myyoutube纯-go-sabr-播放中英双语字幕与一键授权) · [人人视频](#人人视频模式myrenren美剧韩剧电影弹幕与原生续播) · [TVBox 影视](#影视模式mytvtvbox-订阅网盘直播与投屏) · [性能实测](#实测性能与资源占用数据) · [安装指南](#如何在-macos-与-windows-上安装与更新) · [路线图](ROADMAP.md) · [常见问题](#常见问题faq)
 
 <br>
 
@@ -43,7 +43,7 @@
 
 ## MyDouyin 七模式桌面客户端是什么
 
-**MyDouyin** 是一款运行在 macOS（Apple Silicon / Intel）与 Windows 10/11（x64）上的开源原生桌面客户端，把 **抖音**、**红果短剧**、**TikTok**、**哔哩哔哩**、**YouTube**、**人人视频** 与 **TVBox 影视** 收拢进同一个轻量化窗口。界面由 Go 与原生图形框架 [MyGo](https://github.com/egoist/mygo) 直接绘制，视频统一走系统原生硬件解码管线，不常驻 Chromium / Electron，也不需要安卓模拟器或外部脚本工具链。
+**MyDouyin** 是一款运行在 macOS 13 Ventura 及以上（Apple Silicon / Intel）与 Windows 10/11（x64）上的开源原生桌面客户端，把 **抖音**、**红果短剧**、**TikTok**、**哔哩哔哩**、**YouTube**、**人人视频** 与 **TVBox 影视** 收拢进同一个轻量化窗口。界面由 Go 与原生图形框架 [MyGo](https://github.com/egoist/mygo) 直接绘制，视频统一走系统原生硬件解码管线，不常驻 Chromium / Electron，也不需要安卓模拟器或外部脚本工具链。
 
 | 属性 | 说明 |
 | --- | --- |
@@ -213,7 +213,7 @@ MyTV 自己不带影片。第一次进入时，在「片源管理」里添加订
 
 ### macOS（Apple Silicon / Intel）安装步骤
 
-1. 直接下载最新安装包（Cloudflare 加速源 `https://dl.imclawd.tech/mydouyin/`，或前往 [GitHub Releases](https://github.com/margbug01/MyDouyin/releases/latest)），获取对应芯片的安装包：Apple Silicon（M 系列）选 `mydouyin-<版本>-arm64.dmg`，Intel 芯片选 `mydouyin-<版本>-amd64.dmg`（需要 macOS 13 Ventura 及以上）。不确定的话，点左上角苹果菜单 →「关于本机」，「芯片」一栏写 Apple M 开头的是 Apple Silicon，「处理器」一栏写 Intel 的是 Intel。
+1. 直接下载最新安装包（Cloudflare 加速源 `https://dl.imclawd.tech/mydouyin/`，或前往 [GitHub Releases](https://github.com/margbug01/MyDouyin/releases/latest)），获取对应芯片的安装包（需要 macOS 13 Ventura 及以上，macOS 12 Monterey 及更早版本暂不支持）：Apple Silicon（M 系列）选 `mydouyin-<版本>-arm64.dmg`，Intel 芯片选 `mydouyin-<版本>-amd64.dmg`。不确定的话，点左上角苹果菜单 →「关于本机」，「芯片」一栏写 Apple M 开头的是 Apple Silicon，「处理器」一栏写 Intel 的是 Intel。
 2. 双击打开 `.dmg`，将 **MyDouyin.app** 拖入「应用程序（Applications）」目录。
 3. 首次打开若因应用未做 Apple 官方公证被系统拦截，在「系统设置 › 隐私与安全性」底部点击「仍要打开」，或在终端执行：
 
@@ -243,6 +243,7 @@ curl -fsSL https://dl.imclawd.tech/mydouyin/install.sh | sh
 ### Android TV（实验性）安装步骤
 
 1. 从 Cloudflare 加速源或 [GitHub Releases](https://github.com/margbug01/MyDouyin/releases/latest) 下载 APK：不确定就装 `mydouyin-tv-<版本>-universal.apk`（体积大一些，ARM 的电视和盒子都能装）；确定电视跑的是 64 位系统可以装更小的 `arm64-v8a`，32 位系统装 `armeabi-v7a`（不少电视芯片是 64 位、系统却是 32 位，装错会提示无法安装）。x86 的盒子暂不支持。
+   - **Android 5.1（API 22）的老电视**装 `mydouyin-tv-api22-<版本>-<架构>.apk`（同样分 `arm64-v8a`、`armeabi-v7a`、`universal`）。它是独立的应用（包名 `dev.margbug.mydouyin.tv.legacy`），可以和正式版同时装。系统自带的 WebView 太老，网页登录和 YouTube 可能用不了，请用扫码或「桌面伴侣」登录。
 2. 用 U 盘或局域网传到电视上安装（需要在电视设置里允许安装未知来源的应用），或电脑上执行 `adb install mydouyin-tv-<版本>-universal.apk`。
    - **TCL / 雷鸟国行电视**（2023 年后的 Android 11 固件）：系统安装器自带一层校验，所有 `adb install` / `pm install` 一律报 `INSTALL_FAILED_VERIFICATION_FAILURE`，日志里会出现 `OverseasAppConfig: Verifying begin`。这一层拦的是安装方式，跟包名、签名、APK 内容都没关系，所以改包名、重签都没用。MyDouyin 电视版是普通应用（不当桌面），从电视界面装是放行的：APK 拷到 U 盘插上电视，用「电视卫士 → 应用安装」（或电视上已装好的文件管理器、当贝市场等）打开安装。如果停用过电视卫士（`com.tcl.guard`），先 `adb shell pm enable com.tcl.guard` 恢复。只能走 adb 的话，社区实测可以临时停用系统安装器再装，**装完必须立刻恢复**：
      ```bash

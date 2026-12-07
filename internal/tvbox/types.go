@@ -27,6 +27,9 @@ var (
 	ErrNotSubscription = errors.New("tvbox: no sites found; expected TVBox JSON, a JSON site array, an M3U/TXT playlist, or 名称|接口地址 lines")
 	// ErrRemoteAuth is an OpenList or WebDAV server refusing the login.
 	ErrRemoteAuth = errors.New("tvbox: remote library rejected the credentials")
+	// ErrNeedInteraction is a type-3 spider waiting in vain for the user to
+	// scan a netdisk QR code or verify a page in the engine's dialog.
+	ErrNeedInteraction = errors.New("tvbox: spider needs the user to scan or verify first")
 )
 
 // SiteType identifies the TVBox site protocol type.
@@ -115,6 +118,7 @@ type LiveSource struct {
 	EPG      string            `json:"epg,omitempty"`
 	Headers  map[string]string `json:"headers,omitempty"`
 	Channels []LiveChannel     `json:"channels,omitempty"`
+	Remote   bool              `json:"-"`
 }
 
 // ParseRule is one entry from a TVBox config's "parses" array.
@@ -292,6 +296,10 @@ type ExternalPlayer struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	Path string `json:"path"`
+	// Args are options the player starts with, ahead of the address, as
+	// mpv's --vf=d3d11vpp=scale=2:scaling-mode=nvidia. A macOS .app opened
+	// with `open -a` takes none.
+	Args []string `json:"args,omitempty"`
 }
 
 // SkipRule stores per-title intro/outro skip durations in seconds.
@@ -475,6 +483,7 @@ type Service interface {
 	FetchImage(ctx context.Context, rawURL string, headers map[string]string) ([]byte, error)
 	FetchSubtitle(ctx context.Context, track SubtitleTrack, headers map[string]string) ([]SubtitleCue, error)
 	MediaClient() *http.Client
+	LiveMediaClient() *http.Client
 }
 
 // CineService extends Service with metadata discovery (Douban/TMDB), native
@@ -524,6 +533,7 @@ type CompanionService interface {
 	StartCompanion(ctx context.Context) (CompanionStatus, error)
 	StopCompanion() error
 	ResetCompanion(ctx context.Context) error
+	CompanionDownloadURL(ctx context.Context) (string, error)
 	InstallCompanion(ctx context.Context, source string, onProgress func(done, total int64)) (CompanionStatus, error)
 	Close() error
 }

@@ -8,6 +8,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -26,12 +32,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
@@ -39,6 +47,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.input.pointer.PointerEventTimeoutCancellationException
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isPrimaryPressed
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
@@ -46,6 +58,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
+import androidx.tv.material3.Glow
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
@@ -83,7 +96,7 @@ class PivotSpec(private val fraction: Float) : BringIntoViewSpec {
     }
 }
 
-/** The standard focusable TV surface: 1.06x scale, 2.5dp accent border and a soft accent glow. */
+/** The standard focusable TV surface: focused, it scales 1.06x, lightens and wears the white focus ring with a soft glow. */
 @Composable
 fun TvSurface(
     onClick: () -> Unit,
@@ -91,8 +104,9 @@ fun TvSurface(
     onLongClick: (() -> Unit)? = null,
     shape: RoundedCornerShape = RoundedCornerShape(10.dp),
     container: Color = TvColors.surface,
-    focusedContainer: Color = TvColors.surfaceHigh,
+    focusedContainer: Color = TvColors.focusFill,
     onFocus: ((Boolean) -> Unit)? = null,
+    onPointerClick: (() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
     if (!LocalIsTv.current) {
@@ -104,23 +118,65 @@ fun TvSurface(
         return
     }
     val accent = LocalAccent.current
+    val pointer = remember { MutableInteractionSource() }
+    val hovered by pointer.collectIsHoveredAsState()
+    val focus = remember { FocusRequester() }
+    val focusObserver = if (onFocus != null) Modifier.onFocusChanged { onFocus(it.isFocused) } else Modifier
+    fun activate(action: () -> Unit) {
+        focus.requestFocus()
+        action()
+    }
     Surface(
         onClick = onClick,
         onLongClick = onLongClick,
-        modifier = if (onFocus != null) modifier.onFocusChanged { onFocus(it.isFocused) } else modifier,
+        modifier = modifier.focusRequester(focus).then(focusObserver).hoverable(pointer)
+            .tvPointerClick(
+                onClick = onPointerClick ?: { activate(onClick) },
+                onLongClick = onLongClick?.let { action -> { activate(action) } },
+            ),
         shape = ClickableSurfaceDefaults.shape(shape),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = container,
+            containerColor = if (hovered) focusedContainer else container,
             focusedContainerColor = focusedContainer,
             pressedContainerColor = focusedContainer,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = TvDims.FOCUS_SCALE),
         border = ClickableSurfaceDefaults.border(
-            focusedBorder = Border(BorderStroke(TvDims.focusBorder, accent), shape = shape),
+            border = if (hovered) Border(BorderStroke(2.dp, accent.copy(alpha = 0.75f)), shape = shape) else Border.None,
+            focusedBorder = Border(BorderStroke(TvDims.focusBorder, TvColors.focusRing), inset = TvDims.focusBorder, shape = shape),
         ),
-        glow = ClickableSurfaceDefaults.glow(),
+        glow = ClickableSurfaceDefaults.glow(focusedGlow = Glow(TvColors.focusRing.copy(alpha = 0.4f), 10.dp)),
         content = content,
     )
+}
+
+// TV Material handles D-pad activation itself. This adds only pointer gestures.
+@Composable
+internal fun Modifier.tvPointerClick(onClick: () -> Unit, onLongClick: (() -> Unit)? = null): Modifier {
+    val click by rememberUpdatedState(onClick)
+    val longClick by rememberUpdatedState(onLongClick)
+    return pointerInput(onLongClick != null) {
+        awaitEachGesture {
+            val down = awaitFirstDown()
+            if (down.type == PointerType.Mouse && !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
+            down.consume()
+            val up = try {
+                if (longClick == null) waitForUpOrCancellation()
+                else withTimeout(viewConfiguration.longPressTimeoutMillis) { waitForUpOrCancellation() }
+            } catch (_: PointerEventTimeoutCancellationException) {
+                longClick?.invoke()
+                do {
+                    val event = awaitPointerEvent()
+                    event.changes.forEach { it.consume() }
+                } while (event.changes.any { it.pressed })
+                null
+            }
+            if (up != null) {
+                up.consume()
+                click()
+            }
+        }
+    }
 }
 
 /** One-line title that starts a marquee after 600 ms of focus when it does not fit. */
@@ -247,7 +303,7 @@ fun PillButton(
         modifier = modifier,
         shape = RoundedCornerShape(50),
         container = if (selected) accent.copy(alpha = 0.28f) else TvColors.surface,
-        focusedContainer = if (selected) accent.copy(alpha = 0.5f) else TvColors.surfaceHigh,
+        focusedContainer = if (selected) accent.copy(alpha = 0.5f) else TvColors.focusFill,
         onFocus = onFocus,
     ) {
         Text(
@@ -288,8 +344,22 @@ fun StatusMessage(
 }
 
 @Composable
-fun KeyHint(keys: String, label: String) {
+fun KeyHint(keys: String, label: String, onClick: (() -> Unit)? = null) {
     if (!LocalIsTv.current) return
+    if (onClick == null) {
+        KeyHintLabel(keys, label)
+    } else {
+        TvSurface(
+            onClick = onClick,
+            modifier = Modifier.focusProperties { canFocus = false },
+            shape = RoundedCornerShape(4.dp),
+            container = Color.Transparent,
+        ) { KeyHintLabel(keys, label) }
+    }
+}
+
+@Composable
+private fun KeyHintLabel(keys: String, label: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
             keys,

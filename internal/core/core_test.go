@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -160,13 +162,121 @@ func TestSettingsPatchAndProxyValidation(t *testing.T) {
 	}
 }
 
+func TestPickLANIP(t *testing.T) {
+	const up = net.FlagUp | net.FlagBroadcast
+	iface := func(name string, flags net.Flags, ips ...string) lanIface {
+		i := lanIface{name: name, flags: flags}
+		for _, ip := range ips {
+			i.addrs = append(i.addrs, &net.IPNet{IP: net.ParseIP(ip)})
+		}
+		return i
+	}
+	for _, tc := range []struct {
+		name   string
+		route  string
+		ifaces []lanIface
+		want   string
+	}{
+		{"benchmark tunnel route", "198.18.0.1", []lanIface{
+			iface("tun0", net.FlagUp|net.FlagPointToPoint, "198.18.0.1"),
+			iface("wlan0", up, "192.168.1.50"),
+		}, "192.168.1.50"},
+		{"private tunnel route", "172.19.0.1", []lanIface{
+			iface("utun4", net.FlagUp|net.FlagPointToPoint, "172.19.0.1"),
+			iface("en0", up, "192.168.3.10"),
+		}, "192.168.3.10"},
+		{"private route on second LAN", "10.0.0.5", []lanIface{
+			iface("en0", up, "192.168.1.10"),
+			iface("en1", up, "10.0.0.5"),
+		}, "10.0.0.5"},
+		{"unassigned route", "10.0.0.99", []lanIface{
+			iface("enp2s0", up, "10.0.0.5"),
+			iface("wlp3s0", up, "192.168.1.10"),
+		}, "192.168.1.10"},
+		{"private before CGNAT route", "100.64.0.5", []lanIface{
+			iface("eth0", up, "100.64.0.5", "172.16.2.3"),
+		}, "172.16.2.3"},
+		{"CGNAT before public route", "203.0.113.5", []lanIface{
+			iface("eth0", up, "203.0.113.5", "100.127.255.254"),
+		}, "100.127.255.254"},
+		{"other unicast without a route", "", []lanIface{
+			iface("Local Area Connection", up, "203.0.113.5"),
+		}, "203.0.113.5"},
+		{"only link-local and benchmark addresses", "198.18.0.1", []lanIface{
+			iface("eth0", up, "169.254.3.4", "198.18.0.1", "198.19.255.254"),
+		}, "127.0.0.1"},
+		{"no unicast IPv4", "", []lanIface{
+			iface("eth0", up, "0.0.0.0", "127.0.0.2", "224.0.0.1", "255.255.255.255", "fd00::1"),
+		}, "127.0.0.1"},
+		{"real bridge is the only LAN", "192.168.2.20", []lanIface{
+			iface("bridge0", up, "192.168.2.20"),
+			iface("utun3", net.FlagUp|net.FlagPointToPoint, "172.19.0.1"),
+		}, "192.168.2.20"},
+		{"real LAN before routed bridge", "10.1.0.2", []lanIface{
+			iface("bridge100", up, "10.1.0.2"),
+			iface("en0", up, "192.168.1.8"),
+		}, "192.168.1.8"},
+		{"no eligible interface", "", []lanIface{
+			iface("eth0", net.FlagBroadcast, "10.0.0.1"),
+			iface("vpn0", net.FlagUp|net.FlagPointToPoint, "10.0.0.2"),
+			iface("pseudo0", net.FlagUp|net.FlagLoopback, "10.0.0.3"),
+			iface("TAP-Windows", up, "10.0.0.4"),
+		}, "127.0.0.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := pickLANIP(net.ParseIP(tc.route), tc.ifaces); got != tc.want {
+				t.Errorf("pickLANIP(%q) = %s, want %s", tc.route, got, tc.want)
+			}
+		})
+	}
+}
+
+// Android denies apps net.Interfaces (#306); the ioctl listing must name the
+// same interfaces and IPv4 addresses where both work.
+func TestIfconfListsWhatNetInterfacesDoes(t *testing.T) {
+	got, err := ifconfIfaces()
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skip("Linux and Android only")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{}
+	all, _ := net.Interfaces()
+	for _, iface := range all {
+		addrs, _ := iface.Addrs()
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil {
+				want[fmt.Sprintf("%s %s up=%v", iface.Name, n.IP, iface.Flags&net.FlagUp != 0)] = true
+			}
+		}
+	}
+	for _, iface := range got {
+		for _, a := range iface.addrs {
+			line := fmt.Sprintf("%s %s up=%v", iface.name, a.(*net.IPNet).IP, iface.flags&net.FlagUp != 0)
+			if !want[line] {
+				t.Errorf("ifconf %q not in net.Interfaces %v", line, want)
+			}
+			delete(want, line)
+		}
+	}
+	for line := range want {
+		t.Errorf("net.Interfaces %q missing from ifconf", line)
+	}
+}
+
 func TestPhoneRemotePushesEventsToTheTV(t *testing.T) {
-	c := startCore(t, Config{EnableRemoteWeb: true})
+	c := startCore(t, Config{EnableRemoteWeb: true, DeviceName: "客厅电视"})
 	remote := c.Info().RemoteWebURL
 	if !strings.Contains(remote, "/remote?k=") {
 		t.Fatalf("remoteWebUrl = %q", remote)
 	}
-	// The QR code's URL serves the page; a guess does not.
+	var health struct{ RemoteWebURL string }
+	if call(t, c, "GET", "/api/v1/health", nil, &health); health.RemoteWebURL != remote {
+		t.Fatalf("health remoteWebUrl = %q, want %q", health.RemoteWebURL, remote)
+	}
+	events := dialWS(t, c, "/api/v1/events")
+	// The QR code's URL serves the page, and the TV hears a phone opened it; a guess does not.
 	resp, err := http.Get(remote)
 	if err != nil {
 		t.Fatal(err)
@@ -176,12 +286,14 @@ func TestPhoneRemotePushesEventsToTheTV(t *testing.T) {
 	if resp.StatusCode != 200 || !bytes.Contains(page, []byte("MyDouyin 手机助手")) || len(page) > 30<<10 {
 		t.Fatalf("page: %d, %d bytes", resp.StatusCode, len(page))
 	}
+	if p := readEvent(t, events, EvToast); p["message"] != "手机已连接扫码助手" {
+		t.Fatalf("toast on scan = %v", p)
+	}
 	base, key, _ := strings.Cut(remote, "/remote?k=")
 	if resp, _ := http.Get(base + "/remote?k=wrong"); resp.StatusCode != 403 {
 		t.Fatalf("wrong key = %d", resp.StatusCode)
 	}
-	events := dialWS(t, c, "/api/v1/events")
-	push := func(path string, body any) int {
+	send := func(path, key string, body any) *http.Response {
 		b, _ := json.Marshal(body)
 		req, _ := http.NewRequest("POST", base+"/remote/api/"+path, bytes.NewReader(b))
 		req.Header.Set("X-Remote-Key", key)
@@ -189,8 +301,23 @@ func TestPhoneRemotePushesEventsToTheTV(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		return resp
+	}
+	push := func(path string, body any) int {
+		resp := send(path, key, body)
 		resp.Body.Close()
 		return resp.StatusCode
+	}
+	// The page's connection line: the TV's name, or 403 for an old QR code.
+	ping := send("ping", key, struct{}{})
+	var pong struct{ Name string }
+	json.NewDecoder(ping.Body).Decode(&pong)
+	ping.Body.Close()
+	if ping.StatusCode != 200 || pong.Name != "客厅电视" {
+		t.Fatalf("ping = %d %+v", ping.StatusCode, pong)
+	}
+	if stale := send("ping", "old", struct{}{}); stale.StatusCode != 403 {
+		t.Fatalf("ping with an old key = %d", stale.StatusCode)
 	}
 	push("search", map[string]string{"query": "三体", "mode": "bili"})
 	if p := readEvent(t, events, EvRemoteSearch); p["query"] != "三体" || p["mode"] != "bili" {
@@ -264,6 +391,73 @@ func TestNativeBridgeRoundTrip(t *testing.T) {
 	}
 }
 
+func TestDouyinTVQRLoginPersistsOnlyConfirmedSession(t *testing.T) {
+	c := startCore(t, Config{})
+	profile := c.env.profileDir
+	if err := os.MkdirAll(profile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profile, "cookies.json"), []byte("[]"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	conn := dialWS(t, c, "/api/v1/native/bridge")
+	go func() {
+		ctx := context.Background()
+		for _, r := range []struct {
+			value, cookies string
+			mainSite       bool
+		}{
+			{`{"src":"data:image/png;base64,AAAA"}`, "", false},
+			{`{"scanned":true}`, "sessionid=test-session", false},
+			{`"invalid"`, "sessionid=test-session", true},
+			{`{"signedIn":true}`, "sessionid=test-session", false},
+			{`"valid"`, "sessionid=verified-test-session", true},
+		} {
+			var req bridgeRequest
+			if err := wsjson.Read(ctx, conn, &req); err != nil {
+				return
+			}
+			params := req.Params.(map[string]any)
+			want := "https://creator.douyin.com/?tv_login="
+			if r.mainSite {
+				want = "https://www.douyin.com/user/self"
+			}
+			if req.Method != "webview.eval" || !strings.HasPrefix(params["url"].(string), want) || params["blank"] != false {
+				t.Errorf("unexpected login bridge request: %s %v", req.Method, params["url"])
+			}
+			if err := wsjson.Write(ctx, conn, map[string]any{"id": req.ID, "result": map[string]any{"value": r.value, "cookies": r.cookies}}); err != nil {
+				return
+			}
+		}
+	}()
+	const authPath = "/api/v1/auth/douyin/qr/"
+	var start QRStart
+	if status := call(t, c, http.MethodPost, authPath+"start", nil, &start); status != 200 || start.SessionID == "" {
+		t.Fatalf("QR start: status %d, %+v", status, start)
+	}
+	poll := func(want string) QRPoll {
+		t.Helper()
+		var out QRPoll
+		if status := call(t, c, http.MethodGet, authPath+"poll?sessionId="+start.SessionID, nil, &out); status != 200 || out.Status != want {
+			t.Fatalf("QR poll: status %d, %+v, want %s", status, out, want)
+		}
+		return out
+	}
+	if qr := poll(QRWaiting); !strings.HasPrefix(qr.QRURL, "data:image/") {
+		t.Fatalf("missing QR image: %+v", qr)
+	}
+	poll(QRScanned)
+	if raw, _ := os.ReadFile(filepath.Join(profile, "cookies.json")); string(raw) != "[]" {
+		t.Fatal("unconfirmed cookies were saved")
+	}
+	poll(QRConfirmed)
+	poll(QRExpired)
+	var auth struct{ Modes map[Mode]AuthState }
+	if status := call(t, c, http.MethodGet, "/api/v1/auth/status", nil, &auth); status != 200 || !auth.Modes[ModeDouyin].SignedIn {
+		t.Fatalf("saved login: HTTP %d, %+v", status, auth.Modes[ModeDouyin])
+	}
+}
+
 func jsonString(s string) string { b, _ := json.Marshal(s); return string(b) }
 
 func TestWebWithoutCompanionOrBridgeAsksForTheCompanion(t *testing.T) {
@@ -291,6 +485,59 @@ func TestProgressGoesToHistoryAndDeleteHidesIt(t *testing.T) {
 	call(t, c, "GET", "/api/v1/hub/history", nil, &h)
 	if len(h.Items) != 0 {
 		t.Fatalf("after delete: %+v", h.Items)
+	}
+}
+
+func TestHistoryFiltersUnknownHubSources(t *testing.T) {
+	c := startCore(t, Config{})
+	now := time.Now()
+	c.env.hub.RecordBatch([]hub.Item{
+		{Source: hub.Source("fanqie"), ID: "7001", Title: "番茄小说", WatchedAt: now},
+		{Source: hub.Douyin, ID: "7300000000000000001", Title: "抖音视频", WatchedAt: now.Add(-time.Minute)},
+	})
+	for _, path := range []string{"/api/v1/hub/history", "/api/v1/hub/history?limit=1"} {
+		var h struct{ Items []MediaCard }
+		if st := call(t, c, "GET", path, nil, &h); st != http.StatusOK {
+			t.Fatalf("%s: status %d", path, st)
+		}
+		if len(h.Items) != 1 || h.Items[0].Source != ModeDouyin || h.Items[0].ID != "7300000000000000001" {
+			t.Fatalf("%s: items = %+v, want only douyin item", path, h.Items)
+		}
+	}
+}
+
+func BenchmarkMergedHistory(b *testing.B) {
+	c, err := Start(b.TempDir(), b.TempDir(), Config{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(c.Stop)
+	const total = 1000
+	base := time.Now()
+	items := make([]hub.Item, total)
+	for i := range items {
+		src := hubSource(modes[i%len(modes)])
+		if i%4 == 0 {
+			src = hub.Source("fanqie")
+		}
+		items[i] = hub.Item{
+			Source:    src,
+			ID:        fmt.Sprintf("item-%d", i),
+			Title:     fmt.Sprintf("title-%d", i),
+			WatchedAt: base.Add(-time.Duration(i) * time.Second),
+		}
+	}
+	c.env.hub.RecordBatch(items)
+	if err := c.env.hub.Flush(); err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
+	b.ResetTimer()
+	for b.Loop() {
+		got := c.mergedHistory(ctx)
+		if len(got) == 0 {
+			b.Fatal("empty mergedHistory")
+		}
 	}
 }
 

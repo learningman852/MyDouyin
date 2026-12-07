@@ -314,7 +314,7 @@ func (a *app) tickAlbum(s *slot, now time.Time) time.Duration {
 	switch {
 	case i < n-1:
 		s.clock.show(i+1, now)
-	case a.autoNext && p.idx+1 < len(p.list) && p.list[p.idx] == s:
+	case a.autoNext && a.hasAutoNext(p) && p.list[p.idx] == s:
 		s.clock.stop(now) // once: the step comes after this frame
 		a.advanceAfterFrame(p, s)
 		return 0
@@ -527,7 +527,7 @@ func (a *app) syncClipPreload() {
 	_, i := s.photoAt()
 	ni := i + 1
 	if ni >= len(ps) {
-		if a.autoNext && p.idx+1 < len(p.list) {
+		if a.autoNext && a.hasAutoNext(p) {
 			a.clipPreload.close()
 			return
 		}
@@ -654,7 +654,7 @@ func (a *app) albumPicture(c *ui.Context, s *slot, surface *nativeSurface, radiu
 			ui.Image(c, bmp).Fill().Fit(ui.Contain)
 		} else {
 			ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().Children(func() {
-				ui.Text(c, onOff(a.photoFailed(ph), "图片没载入", "图片载入中…")).FontSize(13).TextColor(vid.muted)
+				ui.Text(c, tl(onOff(a.photoFailed(ph), "图片没载入", "图片载入中…"))).FontSize(13).TextColor(vid.muted)
 			})
 		}
 	})
@@ -672,11 +672,11 @@ func (a *app) livePhotoBadge(c *ui.Context, s *slot) {
 	}
 	done := a.clip != nil && a.clip.s == s && a.clip.done
 	b := ui.ButtonBase(c.Key("live-photo")).Absolute().Top(top).Left(14).Height(24).PaddingX(9).Gap(4).Radius(12).Row().AlignItems(ui.Center).
-		FocusRing(false).Label("再播一遍实况")
+		FocusRing(false).Label(tl("再播一遍实况"))
 	b.Background(ui.RGBA(0, 0, 0, onOff[float32](b.Hovered(), 0.65, 0.45)))
 	b.Children(func() {
 		ui.Icon(c, iconLivePhoto).Size(14, 14).TextColor(white)
-		ui.Text(c, onOff(done || b.Hovered(), "实况 · 再播一遍", "实况")).FontSize(12).FontWeight(600).TextColor(white)
+		ui.Text(c, tl(onOff(done || b.Hovered(), "实况 · 再播一遍", "实况"))).FontSize(12).FontWeight(600).TextColor(white)
 	})
 	if b.Clicked() {
 		a.replayClip()
@@ -697,7 +697,7 @@ func (a *app) albumNav(c *ui.Context, s *slot, h, alpha float32, active bool) bo
 		label string
 		d     int
 	}{{"photo-prev", iconBack, "上一张", -1}, {"photo-next", iconNext, "下一张", 1}} {
-		b := ui.ButtonBase(c.Key(it.key)).Absolute().Top(max(0, h/2-20)).Size(40, 40).Radius(20).Center().FocusRing(false).Label(it.label).Opacity(alpha)
+		b := ui.ButtonBase(c.Key(it.key)).Absolute().Top(max(0, h/2-20)).Size(40, 40).Radius(20).Center().FocusRing(false).Label(tl(it.label)).Opacity(alpha)
 		if !active {
 			b.PassThrough()
 		}
@@ -727,7 +727,7 @@ func (a *app) albumProgress(c *ui.Context, s *slot) {
 	if n < 2 {
 		return
 	}
-	bar := ui.Box(c.Key("album-progress")).Height(18).Margin(0, 12).Cursor(ui.CursorPointer).Label("图片进度")
+	bar := ui.Box(c.Key("album-progress")).Height(18).Margin(0, 12).Cursor(ui.CursorPointer).Label(tl("图片进度"))
 	w := bar.Bounds().W
 	at := func(x float32) int {
 		if w <= 0 {
@@ -812,14 +812,17 @@ func (a *app) albumControls(c *ui.Context, s *slot, w, alpha float32, active boo
 			if iconButton(c.Key("toggle"), onOff(a.paused, iconPlay, iconPause), 16, white, onOff(a.paused, "播放", "暂停")).Clicked() {
 				a.toggle()
 			}
-			ui.Text(c, albumCount(s)).FontSize(12).FontWeight(500).TextColor(ui.RGBA(255, 255, 255, 0.85)).Margin(0, 6, 0, 2).
+			ui.Text(c, tl(albumCount(s))).FontSize(12).FontWeight(500).TextColor(ui.RGBA(255, 255, 255, 0.85)).Margin(0, 6, 0, 2).
 				SingleLine().Shrink(1).MinWidth(0)
 			ui.Box(c).Grow(1)
 			if fits(75) && toggleChip(c.Key("next"), "连播", a.autoNext).Clicked() {
 				a.autoNext = !a.autoNext
 			}
+			if a.cur().ordered() && fits(75) && toggleChip(c.Key("reverse"), "倒序", a.reverseNext).Clicked() {
+				a.reverseNext = !a.reverseNext
+			}
 			if fits(75) && toggleChip(c.Key("clear"), "清屏", a.clear).Clicked() {
-				a.clear = !a.clear
+				a.setClear(!a.clear)
 			}
 			if fits(39) && iconButton(c.Key("photo-full"), iconZoomIn, 17, white, "查看原图").Clicked() {
 				a.openPhotoViewer(s)
@@ -899,9 +902,9 @@ func photoName(n, i int, ext string) string {
 	return fmt.Sprintf("%0*d%s", width, i+1, ext)
 }
 
-// savePhotos downloads s's pictures to Downloads/抖音-<author>-<id>/: all of
-// them, or only the one shown.
-func (a *app) savePhotos(s *slot, all bool) {
+// saveShownPhoto downloads the picture of s shown to its post's folder in
+// Downloads, Downloads/抖音-<author>-<id>/, where save puts them all.
+func (a *app) saveShownPhoto(s *slot) {
 	if s.saved == "保存中…" || !s.v.IsAlbum() {
 		return
 	}
@@ -910,40 +913,15 @@ func (a *app) savePhotos(s *slot, all bool) {
 		s.saved = "下载失败：" + err.Error()
 		return
 	}
-	dir := filepath.Join(downloads, albumDir("抖音", s.v))
+	dir := filepath.Join(downloads, albumDir(onOff(a.isTikTok(), platformTikTok, platformDouyin), s.v))
 	ps := s.photos()
-	n, from := len(ps), 0
-	if !all {
-		_, from = s.photoAt()
-		ps = ps[from : from+1]
-	}
+	_, from := s.photoAt()
+	n := len(ps)
+	ps = ps[from : from+1]
 	fetch := a.fetchImage
 	s.saved = "保存中…"
 	go func() {
-		err := os.MkdirAll(dir, 0o755)
-		saved := 0
-		for i, ph := range ps {
-			if err != nil {
-				break
-			}
-			var data []byte
-			var used string
-			for _, candidate := range []string{photoSource(ph), ph.FallbackURL, ph.URL} {
-				if candidate == "" || candidate == used {
-					continue
-				}
-				used = candidate
-				if data, err = fetch(candidate); err == nil {
-					break
-				}
-			}
-			if err == nil {
-				err = os.WriteFile(filepath.Join(dir, photoName(n, from+i, guessImageExt(used, data))), data, 0o644)
-			}
-			if err == nil {
-				saved++
-			}
-		}
+		saved, err := savePhotoFiles(context.Background(), fetch, dir, ps, n, from, nil)
 		a.post(func() {
 			if err != nil {
 				log.Printf("douyin: saved %d of %d pictures of %s: %v", saved, len(ps), s.v.ID, err)
@@ -956,8 +934,44 @@ func (a *app) savePhotos(s *slot, all bool) {
 	}()
 }
 
+// savePhotoFiles writes ps, pictures from+0… of a post of n, to dir, each
+// from the first of its sources that answers, until ctx is done. done hears
+// each one written.
+func savePhotoFiles(ctx context.Context, fetch func(string) ([]byte, error), dir string, ps []dy.Photo, n, from int, done func(saved int)) (int, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return 0, err
+	}
+	for i, ph := range ps {
+		if err := ctx.Err(); err != nil {
+			return i, err
+		}
+		var data []byte
+		var used string
+		var err error
+		for _, candidate := range []string{photoSource(ph), ph.FallbackURL, ph.URL} {
+			if candidate == "" || candidate == used {
+				continue
+			}
+			used = candidate
+			if data, err = fetch(candidate); err == nil {
+				break
+			}
+		}
+		if err == nil {
+			err = os.WriteFile(filepath.Join(dir, photoName(n, from+i, guessImageExt(used, data))), data, 0o644)
+		}
+		if err != nil {
+			return i, err
+		}
+		if done != nil {
+			done(i + 1)
+		}
+	}
+	return len(ps), nil
+}
+
 // saveLiveClip downloads the 实况 clip of s's picture shown to its post's
-// folder in Downloads, beside the picture as savePhotos names it: 02.mp4
+// folder in Downloads, beside the picture as save names it: 02.mp4
 // by 02.jpeg.
 func (a *app) saveLiveClip(s *slot) {
 	ph, i := s.photoAt()

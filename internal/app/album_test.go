@@ -477,7 +477,7 @@ func TestSaveAlbumPhotos(t *testing.T) {
 	os.RemoveAll(dir)
 	tt.Key(0, ui.KeyRight)
 	s.saved = ""
-	a.savePhotos(s, false)
+	a.saveShownPhoto(s)
 	waitFor(t, a, tt, func() bool { return strings.HasPrefix(s.saved, "已存到") })
 	if got := names(); !slices.Equal(got, []string{"02.jpeg"}) {
 		t.Fatalf("saved the one shown as %q", got)
@@ -486,7 +486,7 @@ func TestSaveAlbumPhotos(t *testing.T) {
 	s.v.Album.Photos[1].DownloadURL = "https://x.test/missing/1.jpeg"
 	s.v.Album.Photos[1].FallbackURL = "https://x.test/missing/1.jpeg"
 	s.saved = ""
-	a.savePhotos(s, false)
+	a.saveShownPhoto(s)
 	waitFor(t, a, tt, func() bool { return strings.HasPrefix(s.saved, "已存到") })
 	if got := names(); !slices.Equal(got, []string{"02.webp"}) {
 		t.Fatalf("fallback saved as %q, want [02.webp]", got)
@@ -584,11 +584,11 @@ func TestAlbumKeysSayWhy(t *testing.T) {
 	t.Parallel()
 	a, tt, _ := newAlbumApp(t, albumVideo("p", 2, ""))
 	for key, want := range map[ui.Key]string{ui.KeyB: "图文不支持弹幕", ui.KeyBracketRight: "图文不能调倍速"} {
-		dmOff, speed := a.dmOff, a.speed
+		dmOff, speed := a.dmOff, a.playSpeed()
 		tt.Key(0, key)
 		tt.Frame()
-		if a.indicator.label != want || a.dmOff != dmOff || a.speed != speed {
-			t.Fatalf("%v: indicator %q, danmaku off %v, speed %g", key, a.indicator.label, a.dmOff, a.speed)
+		if a.indicator.label != want || a.dmOff != dmOff || a.playSpeed() != speed {
+			t.Fatalf("%v: indicator %q, danmaku off %v, speed %g", key, a.indicator.label, a.dmOff, a.playSpeed())
 		}
 	}
 }
@@ -872,10 +872,10 @@ func TestLivePhotoPausesWithSlideshow(t *testing.T) {
 	tt.Frame()
 	together("Space again", true)
 	tt.ClickAt(400, 300)
-	tt.Frame()
+	tt.Advance(time.Second) // past a double click
 	together("a press on the picture", false)
 	tt.ClickAt(400, 300)
-	tt.Frame()
+	tt.Advance(time.Second)
 	together("another press", true)
 	tt.Move(500, 300)
 	tt.Frame()

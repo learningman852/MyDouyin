@@ -40,6 +40,9 @@ type fakeHGAccount struct {
 	favWrites []string
 	favErr    error
 	reserves  []string
+
+	sentDanmaku []hg.Danmaku // with At and Text as sent, ID the series and episode
+	danmakuErr  error
 }
 
 func qrPNG(t *testing.T) []byte {
@@ -161,6 +164,16 @@ func (f *fakeHGAccount) CloudReserve(_ context.Context, id string) error {
 	f.reserves = append(f.reserves, id)
 	f.upcoming = append(f.upcoming, hg.CloudReservation{Series: hg.Series{ID: id, Title: "新季"}})
 	return nil
+}
+
+func (f *fakeHGAccount) SendDanmaku(_ context.Context, seriesID, episodeID string, at time.Duration, text string) (hg.Danmaku, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sentDanmaku = append(f.sentDanmaku, hg.Danmaku{ID: seriesID + "/" + episodeID, At: at, Text: text})
+	if f.danmakuErr != nil {
+		return hg.Danmaku{}, f.danmakuErr
+	}
+	return hg.Danmaku{ID: "7710000000000000001", At: at, Text: text}, nil
 }
 
 func (f *fakeHGAccount) snapshot() (uploads []hg.CloudProgress, favWrites []string, cancelled []string) {
@@ -393,15 +406,15 @@ func TestHGSettingsShowsHongguoAccount(t *testing.T) {
 	t.Parallel()
 	acct := &fakeHGAccount{loggedIn: true, account: hg.Account{BizUserID: "1", Name: "追剧达人"}}
 	a, tt := newHGAuthTestApp(t, acct)
-	a.openSettings(settingsAccount)
+	a.openSettings(settingsChannels)
 	tt.Frame()
-	if !tt.HasText("红果账号") || !tt.HasText("追剧达人") || !tt.HasText("退出登录") || tt.HasText("抖音账号") {
-		t.Fatalf("account page: %q", tt.Texts())
+	if !tt.HasText("红果账号") || !tt.HasText("追剧达人") || !tt.HasText("退出登录") {
+		t.Fatalf("channels page: %q", tt.Texts())
 	}
-	a.openSettings(settingsHongguo)
+	tvClickScrolled(t, a, tt, "高级 · 红果签名与 MyTV 引擎")
 	tt.Frame()
-	if !tt.HasText("红果账号") || !tt.HasText("匿名设备") {
-		t.Fatalf("hongguo page: %q", tt.Texts())
+	if !tt.HasText("红果匿名设备") {
+		t.Fatalf("hongguo advanced section: %q", tt.Texts())
 	}
 }
 
@@ -573,12 +586,12 @@ func TestHGCloudHistoryKeepsSeriesWhenSingleVideosFail(t *testing.T) {
 			{Series: hg.Series{ID: "2"}, EpisodeIndex: 1, UpdatedAt: time.Unix(200, 0), BookType: hg.BookTypeSingle},
 		},
 	}
-	got, err := hgReadCloudHistory(context.Background(), acct)
+	got, err := hg.ReadCloudHistory(context.Background(), acct)
 	if err != nil || len(got) != 2 || got[0].Series.ID != "2" {
 		t.Fatalf("both types = %+v, %v", got, err)
 	}
 	acct.singleErr = errors.New("boom")
-	got, err = hgReadCloudHistory(context.Background(), acct)
+	got, err = hg.ReadCloudHistory(context.Background(), acct)
 	if err != nil || len(got) != 1 || got[0].Series.ID != "1" {
 		t.Fatalf("single videos failing = %+v, %v", got, err)
 	}

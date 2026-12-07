@@ -1,8 +1,15 @@
 {
   "name": "MyDouyin",
   "identifier": "dev.margbug.mydouyin",
-  "version": "0.2.81",
+  "version": "0.2.94",
   "out": "build.noindex",
+  "macos": {
+    "minimumSystemVersion": "13.0"
+  },
+  "resourcesExclude": [
+    "*.svg",
+    "icon.png"
+  ],
   "updates": {
     "publicKey": "K7fw7HfTPKugvI+7VH/iGeLcKzA3fywLDTQXrlTItw8=",
     "url": "https://raw.githubusercontent.com/learningman852/MyDouyin/updates",

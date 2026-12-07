@@ -2,6 +2,7 @@ package app
 
 import (
 	"math"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,8 +36,8 @@ func TestPlayerKeys(t *testing.T) {
 		tt.Frame()
 		tt.KeyRepeat(0, key)
 		tt.Frame()
-		if a.rate() != 2 || math.Float64frombits(a.speedBits.Load()) != 2 || a.speed != 1.5 {
-			t.Fatalf("%v held: playing at %gx (decoders %g), speed chosen %g; want 2x over 1.5", key, a.rate(), math.Float64frombits(a.speedBits.Load()), a.speed)
+		if a.rate() != 2 || math.Float64frombits(a.speedBits.Load()) != 2 || a.playSpeed() != 1.5 {
+			t.Fatalf("%v held: playing at %gx (decoders %g), speed chosen %g; want 2x over 1.5", key, a.rate(), math.Float64frombits(a.speedBits.Load()), a.playSpeed())
 		}
 		tt.KeyUp(key)
 		tt.Frame()
@@ -55,6 +56,9 @@ func TestPlayerKeys(t *testing.T) {
 // newPlayingShortVideo is 推荐 playing a short video at 1.5x.
 func newPlayingShortVideo(t *testing.T) (*app, *ui.Tester, *slot) {
 	t.Helper()
+	if runtime.GOOS == "linux" {
+		t.Skip("offline media.Open decoding is not implemented on Linux")
+	}
 	f, err := media.Open("../../testdata/silent.mp4")
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +73,7 @@ func newPlayingShortVideo(t *testing.T) (*app, *ui.Tester, *slot) {
 	t.Cleanup(func() { s.dec.Close() })
 	ready(t, s)
 	p := &page{title: "推荐", done: true, list: []*slot{s}}
-	a := withRoots(&app{pages: []*page{p}, speed: 1.5})
+	a := withRoots(&app{pages: []*page{p}, speeds: [modeCount]float64{modeDouyin: 1.5}})
 	tt := newTester(a)
 	tt.Frame()
 	return a, tt, s
@@ -149,8 +153,8 @@ func TestReboundKeysMyTV(t *testing.T) {
 		tt.Key(0, k)
 		tt.Frame()
 	}
-	if !a.tv.player.paused || !a.theater || a.speed != 1.25 {
-		t.Fatalf("P, T, =: paused %v, 网页全屏 %v, %gx", a.tv.player.paused, a.theater, a.speed)
+	if !a.tv.player.paused || !a.theater || a.playSpeed() != 1.25 {
+		t.Fatalf("P, T, =: paused %v, 网页全屏 %v, %gx", a.tv.player.paused, a.theater, a.playSpeed())
 	}
 }
 
@@ -177,7 +181,7 @@ func TestReboundSeekBili(t *testing.T) {
 // 1x, each saying so; a live room keeps to 1x; ⌘⇧[ stays 透明度's.
 func TestSpeedKeys(t *testing.T) {
 	t.Parallel()
-	a := withRoots(&app{pages: []*page{stub("推荐", 2)}, speed: 1})
+	a := withRoots(&app{pages: []*page{stub("推荐", 2)}})
 	a.speedStep = 0.1
 	tt := newTester(a)
 	tt.Frame()
@@ -190,38 +194,38 @@ func TestSpeedKeys(t *testing.T) {
 		tt.Frame()
 	}
 	// The indicator says each press at once; the players wait for the last.
-	if a.speed != 1.3 || a.speedBits.Load() != before || !says("1.3x") {
-		t.Fatalf("] ×3 by 0.1, pressing: %gx, players at %gx", a.speed, math.Float64frombits(a.speedBits.Load()))
+	if a.playSpeed() != 1.3 || a.speedBits.Load() != before || !says("1.3x") {
+		t.Fatalf("] ×3 by 0.1, pressing: %gx, players at %gx", a.playSpeed(), math.Float64frombits(a.speedBits.Load()))
 	}
 	time.Sleep(speedSettle)
 	tt.Frame()
-	if a.speed != 1.3 || math.Float64frombits(a.speedBits.Load()) != 1.3 || !says("1.3x") {
-		t.Fatalf("] ×3 by 0.1: %gx, texts %q", a.speed, tt.Texts())
+	if a.playSpeed() != 1.3 || math.Float64frombits(a.speedBits.Load()) != 1.3 || !says("1.3x") {
+		t.Fatalf("] ×3 by 0.1: %gx, texts %q", a.playSpeed(), tt.Texts())
 	}
 	tt.Key(0, ui.KeyBackslash)
 	tt.Frame()
-	if a.speed != 1 || !says("1x") {
-		t.Fatalf("\\: %gx, texts %q", a.speed, tt.Texts())
+	if a.playSpeed() != 1 || !says("1x") {
+		t.Fatalf("\\: %gx, texts %q", a.playSpeed(), tt.Texts())
 	}
 	a.speedStep = 0.5
 	for range 10 {
 		tt.Key(0, ui.KeyBracketLeft)
 		tt.Frame()
 	}
-	if a.speed != minSpeed {
-		t.Fatalf("[ ×10 by 0.5: %gx, want %g", a.speed, minSpeed)
+	if a.playSpeed() != minSpeed {
+		t.Fatalf("[ ×10 by 0.5: %gx, want %g", a.playSpeed(), minSpeed)
 	}
 	tt.Key(ui.Cmd|ui.Shift, ui.KeyBracketRight)
 	tt.Frame()
-	if a.speed != minSpeed || a.seeThrough == 0 {
-		t.Fatalf("⌘⇧]: speed %g, 透明度 %g", a.speed, a.seeThrough)
+	if a.playSpeed() != minSpeed || a.seeThrough == 0 {
+		t.Fatalf("⌘⇧]: speed %g, 透明度 %g", a.playSpeed(), a.seeThrough)
 	}
 
 	a.cur().list[0].v.Live = &dy.Live{}
 	tt.Key(0, ui.KeyBracketRight)
 	tt.Frame()
-	if a.speed != minSpeed || !tt.HasText("直播不能调倍速") {
-		t.Fatalf("] on a live room: %gx, texts %q", a.speed, tt.Texts())
+	if a.playSpeed() != minSpeed || !tt.HasText("直播不能调倍速") {
+		t.Fatalf("] on a live room: %gx, texts %q", a.playSpeed(), tt.Texts())
 	}
 }
 
@@ -253,8 +257,8 @@ func TestSpeedKeysMyTV(t *testing.T) {
 	fp.mu.Lock()
 	got = fp.speed
 	fp.mu.Unlock()
-	if a.speed != 0.5 || got != 0.5 {
-		t.Fatalf("[ ×2 in MyTV: speed %g, player at %g; want 0.5", a.speed, got)
+	if a.playSpeed() != 0.5 || got != 0.5 {
+		t.Fatalf("[ ×2 in MyTV: speed %g, player at %g; want 0.5", a.playSpeed(), got)
 	}
 
 	a.tvPop()
@@ -264,8 +268,8 @@ func TestSpeedKeysMyTV(t *testing.T) {
 	waitTV(t, a, tt, "live", func() bool { return a.tv.player != nil && a.tv.player.pl.vp != nil })
 	tt.Key(0, ui.KeyBackslash)
 	tt.Frame()
-	if a.speed != 0.5 || !tt.HasText("直播不能调倍速") {
-		t.Fatalf("\\ on live: speed %g, texts %q", a.speed, tt.Texts())
+	if a.playSpeed() != 0.5 || !tt.HasText("直播不能调倍速") {
+		t.Fatalf("\\ on live: speed %g, texts %q", a.playSpeed(), tt.Texts())
 	}
 }
 
@@ -386,5 +390,21 @@ func TestShortVideoShortcutsBlockedByModals(t *testing.T) {
 				t.Fatalf("%s open: Space toggled paused %v -> %v", tc.name, wasPaused, a.paused)
 			}
 		})
+	}
+}
+
+// 红果's keys and 循环切换模式, added later (#194), take no key a user had
+// already bound elsewhere.
+func TestNewDefaultsYieldToCustomKeys(t *testing.T) {
+	t.Parallel()
+	b := resolveKeys(map[string]string{"clear": "N", "theater": "M"})
+	if b[actClear].name != "N" || len(b[actHGNextDrama].combos) != 0 || b[actTheater].name != "M" || len(b[actCycleMode].combos) != 0 {
+		t.Fatalf("clear %q 换一部 %q theater %q 循环切换模式 %q", b[actClear].name, b[actHGNextDrama].name, b[actTheater].name, b[actCycleMode].name)
+	}
+	if d := resolveKeys(nil); d[actHGNextDrama].name != "N" || d[actCycleMode].name != "M" || d[actSplit].name != "T" {
+		t.Fatalf("defaults: 换一部 %q 循环切换模式 %q 分屏 %q", d[actHGNextDrama].name, d[actCycleMode].name, d[actSplit].name)
+	}
+	if b := resolveKeys(map[string]string{"like": "T"}); b[actLike].name != "T" || len(b[actSplit].combos) != 0 { // #288
+		t.Fatalf("T bound to 点赞 before 分屏 had it: 点赞 %q 分屏 %q", b[actLike].name, b[actSplit].name)
 	}
 }

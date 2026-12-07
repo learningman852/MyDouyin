@@ -12,7 +12,7 @@ import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonEncoder
 import kotlinx.serialization.json.JsonObject
 
-/** One JSON configuration for every boundary with the Go core (docs/tv-core-contract.md). */
+/** One JSON configuration for every boundary with the Go core (verified by ContractJsonTest). */
 val CoreJson = Json {
     ignoreUnknownKeys = true
     explicitNulls = false
@@ -445,11 +445,18 @@ data class QrStart(
     val userCode: String = "",
     val verificationUrl: String = "",
     val expiresInSec: Int = 180,
+    val pollIntervalSec: Int = 2,
     val hint: String = "",
 )
 
 @Serializable
-data class QrPoll(val status: String = "waiting", val account: String = "", val message: String = "") {
+data class QrPoll(
+    val status: String = "waiting",
+    val account: String = "",
+    val message: String = "",
+    val qrUrl: String = "",
+    val slowDown: Boolean = false,
+) {
     val done: Boolean get() = status == "confirmed" || status == "success" || status == "ok"
     val dead: Boolean get() = status == "expired" || status == "failed" || status == "canceled"
 }
@@ -477,6 +484,8 @@ data class TvSettings(
     val skipIntroOutro: Boolean = true,
     val tiktokRegion: String = "US",
     val defaultMode: Mode = Mode.TVBOX,
+    /** The definition Douyin and TikTok videos play in unless picked in the player; "" is 智能. */
+    val preferredQuality: String = "",
 )
 
 @Serializable
@@ -485,6 +494,28 @@ data class Health(
     val version: String = "",
     val remoteWebUrl: String = "",
     val companionOnline: Boolean = false,
+)
+
+/** `GET /api/v1/update`: the newest release and the APK that upgrades this install in place (#304). */
+@Serializable
+data class TvUpdate(
+    val current: String = "",
+    val latest: String = "",
+    val newer: Boolean = false,
+    val notes: String = "",
+    /** Empty when the release has no APK this box runs. */
+    val asset: String = "",
+)
+
+/** `/api/v1/update/download`: [state] is "", "downloading", "ready" (the APK at [path] matched its SHA-256) or "failed". */
+@Serializable
+data class TvDownload(
+    val state: String = "",
+    val asset: String = "",
+    val done: Long = 0,
+    val total: Long = 0,
+    val path: String = "",
+    val error: String = "",
 )
 
 @Serializable

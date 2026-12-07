@@ -90,6 +90,9 @@ func (a *app) recommendsShown() bool {
 // skips is whether v stays out of p: a live room with 跳过直播 on, or
 // what the filters block, in a recommendation list.
 func (a *app) skips(p *page, v dy.Video) bool {
+	if a.skipsUpstream(p, v) {
+		return true
+	}
 	if !a.recommends(p) {
 		return false
 	}
@@ -200,7 +203,7 @@ func parseCount(s string) int {
 }
 
 // countText writes n back for its field: "" for none.
-func countText(n int) string {
+func filterCountText(n int) string {
 	switch {
 	case n <= 0:
 		return ""
@@ -253,7 +256,7 @@ func (a *app) filterSettings(c *ui.Context, group func(string, func()), row func
 	tt := a.isTikTok()
 	f := a.liveFilter()
 	if !fs.loaded || fs.tt != tt {
-		fs.likesText, fs.minSecText, fs.maxMinText = countText(f.MinLikes), intText(f.MinSec), intText(f.MaxMin)
+		fs.likesText, fs.minSecText, fs.maxMinText = filterCountText(f.MinLikes), intText(f.MinSec), intText(f.MaxMin)
 		fs.wordText, fs.authorText = "", ""
 		fs.loaded, fs.tt = true, tt
 	}

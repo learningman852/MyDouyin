@@ -5,8 +5,8 @@ import (
 	"time"
 )
 
-// The types here are the JSON of docs/tv-core-contract.md §5, field for
-// field: the Kotlin app decodes them by these names.
+// Wire JSON types shared with tv/android (Models.kt), verified by
+// internal/core/contract_test.go and ContractJsonTest.kt.
 
 // Mode is one of the seven modes, by the id the contract gives it.
 type Mode string
@@ -284,6 +284,7 @@ type QRStart struct {
 	UserCode        string `json:"userCode"`
 	VerificationURL string `json:"verificationUrl"`
 	ExpiresInSec    int    `json:"expiresInSec"`
+	PollIntervalSec int    `json:"pollIntervalSec,omitempty"`
 	Hint            string `json:"hint"`
 }
 
@@ -297,9 +298,11 @@ const (
 )
 
 type QRPoll struct {
-	Status  string `json:"status"`
-	Account string `json:"account"`
-	Message string `json:"message"`
+	QRURL    string `json:"qrUrl,omitempty"`
+	SlowDown bool   `json:"slowDown,omitempty"`
+	Status   string `json:"status"`
+	Account  string `json:"account"`
+	Message  string `json:"message"`
 }
 
 type AuthState struct {

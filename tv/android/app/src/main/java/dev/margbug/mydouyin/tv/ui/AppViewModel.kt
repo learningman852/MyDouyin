@@ -1,8 +1,10 @@
 package dev.margbug.mydouyin.tv.ui
 
 import android.app.Application
+import android.content.Context
 import android.content.ComponentCallbacks2
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -34,6 +36,7 @@ import dev.margbug.mydouyin.tv.core.LiveGroup
 import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.ModeInfo
+import dev.margbug.mydouyin.tv.core.NativeCrash
 import dev.margbug.mydouyin.tv.core.NativeReverseBridge
 import dev.margbug.mydouyin.tv.core.PairRequest
 import dev.margbug.mydouyin.tv.core.PlayRequest
@@ -59,6 +62,7 @@ import dev.margbug.mydouyin.tv.remote.RemoteState
 import dev.margbug.mydouyin.tv.remote.Transition
 import dev.margbug.mydouyin.tv.remote.UiIntent
 import dev.margbug.mydouyin.tv.remote.openActionFor
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -66,6 +70,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -83,6 +88,8 @@ sealed interface CoreUi {
     data object Ready : CoreUi
     data class Missing(val reason: String) : CoreUi
     data class Failed(val message: String) : CoreUi
+    /** The last start killed the process (#224); [report] is CoreRuntime.previousCrash's. */
+    data class Crashed(val report: String) : CoreUi
 }
 
 /** Content panes reachable from the rail; a channel's own kind decides how [FEED] renders. */
@@ -96,9 +103,19 @@ data class FeedState(
 
 data class DetailUi(val card: MediaCard, val load: Load<Detail> = Load.Loading, val routeId: String = "", val group: Int = 0)
 
-/** The vertical feed being watched; [cards] grows as the feed pages in. */
-data class ShortQueue(val cards: List<MediaCard>, val index: Int, val feedKey: String?) {
+private fun MediaCard.reservationOnly() = extra["reservationOnly"] == JsonPrimitive(true)
+
+/** The feed being watched. Its queue grows as more cards load. */
+data class PlaybackQueue(val cards: List<MediaCard>, val index: Int, val feedKey: String?) {
     val current: MediaCard get() = cards[index]
+
+    fun step(delta: Int): PlaybackQueue? = (index + delta).takeIf { it in cards.indices }?.let { copy(index = it) }
+
+    fun append(items: List<MediaCard>): PlaybackQueue {
+        val action = openActionFor(current)
+        val playable = items.filter { !it.reservationOnly() && (action != OpenAction.LONG_PLAYER || openActionFor(it) == action) }
+        return copy(cards = cards + playable)
+    }
 }
 
 /** Live channels the player can step through with CH+/CH- or the channel list. */
@@ -108,16 +125,43 @@ data class LiveList(val groups: List<Pair<String, List<MediaCard>>>, val index: 
 
 enum class KeyboardLayout { T9, LETTERS }
 
+/**
+ * The search box and its remote keyboard. Both layouts type real characters into [text]; on T9 a
+ * lettered key first opens [picking], its letters and digit to choose from (#305).
+ */
 data class SearchUi(
     val text: String = "",
-    val t9Digits: String = "",
     val layout: KeyboardLayout = KeyboardLayout.T9,
+    val picking: String? = null,
     val suggest: SuggestResponse = SuggestResponse(),
-    val results: Load<SearchResponse>? = null,
-    val submitted: String = "",
+    val submission: SearchSubmission? = null,
+) {
+    fun press(key: String): SearchUi =
+        if (layout == KeyboardLayout.T9 && T9.options(key).isNotEmpty()) copy(picking = key) else copy(text = text + key, picking = null)
+
+    fun pick(char: String) = copy(text = text + char, picking = null)
+    fun cancelPick() = copy(picking = null)
+    fun backspace() = copy(text = text.dropLast(1), picking = null)
+    fun withText(value: String) = copy(text = value, picking = null)
+
+    /** Switching layouts keeps what was typed: both type the same characters. */
+    fun toggleLayout() = copy(layout = if (layout == KeyboardLayout.T9) KeyboardLayout.LETTERS else KeyboardLayout.T9, picking = null)
+
+    /** The core answers a typed query without hot words; keep the last ones for [candidates]. */
+    fun withSuggest(r: SuggestResponse) = copy(suggest = if (r.hot.isEmpty()) r.copy(hot = suggest.hot) else r)
+
+    /** Words offered next to the keyboard: the source's suggestions, then recent and hot words matching [text]. */
+    fun candidates(): List<String> =
+        (suggest.suggestions + (suggest.recent + suggest.hot).filter { T9.matches(text, it) }).distinct()
+}
+
+data class SearchSubmission(
+    val query: String,
+    val mode: Mode?,
+    val load: Load<SearchResponse> = Load.Loading,
 )
 
-data class LoginUi(val mode: Mode, val start: Load<QrStart> = Load.Loading, val message: String = "")
+data class LoginUi(val mode: Mode, val start: Load<QrStart> = Load.Loading, val message: String = "", val retry: Boolean = false)
 
 internal data class WebLoginUi(val site: WebLoginSite, val importing: Boolean = false, val error: String = "")
 
@@ -127,11 +171,24 @@ data class ToastUi(val message: String, val level: ToastLevel, val id: Long)
 
 data class DiskUi(val sourceId: String, val sourceName: String, val path: List<String> = listOf("/"), val entries: Load<List<DiskEntry>> = Load.Loading)
 
+/** A phone can open the remote's QR code only when it names the TV's LAN address, not loopback (#306). */
+internal fun phoneCanReach(remoteWebUrl: String): Boolean {
+    val host = remoteWebUrl.substringAfter("://", "").substringBefore('/').substringBeforeLast(':')
+    return host.isNotEmpty() && host != "127.0.0.1" && host != "localhost"
+}
+
 /** Error code of MyTV calls made before any subscription is added (HTTP 409). */
 const val NEED_SOURCE = "need_source"
 
 /** [AppViewModel.restoreFocusKey] value asking the page's first card to take focus once it exists. */
 const val FOCUS_FIRST = "\u0000first"
+
+internal fun startupMode(lastModeId: String?, defaultMode: Mode, modes: List<ModeInfo>): Mode {
+    val available = modes.map { it.id }
+    return Mode.fromId(lastModeId.orEmpty())?.takeIf { it in available }
+        ?: defaultMode.takeIf { it in available }
+        ?: Mode.TVBOX
+}
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     var core by mutableStateOf<CoreUi>(CoreUi.Starting)
@@ -158,6 +215,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var lastBackAt = 0L
 
     // --- browsing ---
+    private val modePreferences = app.getSharedPreferences("browsing", Context.MODE_PRIVATE)
+    private var channelsJob: Job? = null
+
     var modes by mutableStateOf(Mode.entries.map { ModeInfo(it) })
         private set
     var mode by mutableStateOf(Mode.TVBOX)
@@ -184,7 +244,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var settings by mutableStateOf(TvSettings())
         private set
     val playback = PlaybackController(app, viewModelScope, { client }, { settings }, ::onPlaybackEnded)
-    var shortQueue by mutableStateOf<ShortQueue?>(null)
+    var playbackQueue by mutableStateOf<PlaybackQueue?>(null)
         private set
     var liveList by mutableStateOf<LiveList?>(null)
         private set
@@ -221,7 +281,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     init {
-        startCore()
+        val app = getApplication<Application>()
+        // Starting again would only crash again: show why, and start on 重试.
+        val dataDir = CoreRuntime.dataDir(app)
+        val device = CoreRuntime.deviceLine(app)
+        val crash = CoreRuntime.previousCrash(dataDir, device, nativeLines = null)
+        if (crash == null) {
+            startCore()
+        } else {
+            core = CoreUi.Crashed(crash)
+            viewModelScope.launch {
+                val native = NativeCrash.readCrashBuffer()
+                if (core is CoreUi.Crashed) CoreRuntime.previousCrash(dataDir, device, native)?.let { core = CoreUi.Crashed(it) }
+            }
+        }
     }
 
     fun startCore() {
@@ -241,10 +314,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     launch { c.events(onConnected = { viewModelScope.launch { refreshCompanion() } }).collect(::onEvent) }
                     settings = runCatching { c.settings() }.getOrDefault(TvSettings())
                     loadModes()
-                    selectMode(settings.defaultMode)
+                    val lastModeId = modePreferences.all["lastMode"] as? String
+                    selectMode(startupMode(lastModeId, settings.defaultMode, modes))
                     refreshHistory()
                     launch { refreshCompanion() }
-                    launch { runCatching { c.health() }.onSuccess { if (it.remoteWebUrl.isNotEmpty()) remoteWebUrl = it.remoteWebUrl } }
+                    refreshRemoteUrl()
                 }
             }
         }
@@ -257,21 +331,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- remote control
 
-    /** Bumped by every key while a player is up, so its chrome can show and auto-hide. */
-    var playerKeyTick by mutableIntStateOf(0)
+    var playerInputTick by mutableIntStateOf(0)
         private set
+
+    fun showPlayerChrome() {
+        playerInputTick++
+    }
 
     /** Feeds one key into the state machine; false hands it to Compose focus. */
     fun onKey(input: KeyInput): Boolean {
         if (restoreFocusKey == FOCUS_FIRST) restoreFocusKey = null
         if (input.key == RemoteKey.BACK && input.phase == KeyPhase.DOWN && remote == RemoteState.BrowseContent && backInsidePage()) return true
-        if (remote is RemoteState.LongPlayer || remote is RemoteState.ShortFeed) playerKeyTick++
+        if (remote is RemoteState.LongPlayer || remote is RemoteState.ShortFeed) showPlayerChrome()
         return apply(RemoteMachine.onKey(remote, input))
     }
 
-    /** Back inside a pane with its own depth (disk folders, the pairing pad) steps back there first. */
+    /** Back inside a pane with its own depth (disk folders, the pairing pad, the T9 letter picker) steps back there first. */
     private fun backInsidePage(): Boolean = when {
         page == Page.COMPANION && pairing != null -> { cancelPairing(); true }
+        page == Page.SEARCH && search.picking != null -> { cancelPick(); true }
         page == Page.FEED && currentChannel()?.kind == ChannelKind.DISK && disk != null -> diskUp()
         else -> false
     }
@@ -279,7 +357,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Number keys on remotes that have them: the pairing code, else the T9 keyboard. */
     fun onDigit(digit: String): Boolean = when {
         page == Page.COMPANION && pairing != null -> { pairDigit(digit); true }
-        page == Page.SEARCH && remote == RemoteState.BrowseContent -> { typeKey(digit); true }
+        page == Page.SEARCH && remote == RemoteState.BrowseContent -> { pressKey(digit); true }
         else -> false
     }
 
@@ -308,7 +386,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             Effect.ClosePlayer -> {
                 resolveJob?.cancel()
                 playback.close()
-                shortQueue = null
+                playbackQueue = null
                 liveList = null
                 comments = null
                 prefetched.clear()
@@ -316,9 +394,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             Effect.TogglePlayPause -> playback.togglePlayPause()
             is Effect.SetPlaying -> playback.playWhenReady(effect.playing)
             is Effect.SeekBy -> playback.seekBy(effect.seconds)
-            is Effect.SetSpeed -> playback.setPlaybackSpeed(effect.speed)
+            is Effect.Boost -> playback.boost(effect.on)
             is Effect.FeedStep -> shortStep(effect.delta)
-            is Effect.EpisodeStep -> episodeStep(effect.delta)
+            is Effect.VideoStep -> videoStep(effect.delta)
             is Effect.ChannelStep -> liveStep(effect.delta)
         }
     }
@@ -329,6 +407,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         when (event) {
             is CoreEvent.RemoteSearch -> {
                 leaveOverlays()
+                setSearchText(event.query.trim())
                 showPage(Page.SEARCH)
                 submitSearch(event.query)
                 _focus.tryEmit(Effect.FocusContent)
@@ -402,7 +481,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val detail = (e as? CoreException)?.detail
         val hint = when (detail?.action) {
             ErrorAction.LOGIN -> "（到 设置 → 账号 扫码登录）"
-            ErrorAction.PROXY -> "（需要代理：手机扫码助手里填写）"
+            ErrorAction.PROXY -> if (detail.code == "youtube_verification") "" else "（需要代理：手机扫码助手里填写）"
             ErrorAction.COMPANION -> "（需要桌面伴侣在线）"
             else -> if (detail?.code == NEED_SOURCE) "（MyTV → 片源，或用手机扫码助手粘贴订阅）" else ""
         }
@@ -421,7 +500,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun modeInfo(m: Mode = mode): ModeInfo = modes.firstOrNull { it.id == m } ?: ModeInfo(m)
 
+    fun chooseMode(m: Mode) {
+        if (modes.none { it.id == m }) return
+        modePreferences.edit().putString("lastMode", m.id).apply()
+        selectMode(m)
+    }
+
     fun selectMode(m: Mode) {
+        if (m != mode) {
+            searchJob?.cancel()
+            suggestJob?.cancel()
+            search = search.copy(suggest = SuggestResponse(), submission = null)
+        }
         if (m != mode || channels !is Load.Ready) {
             mode = m
             hero = null
@@ -433,11 +523,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun loadChannels(m: Mode) {
         val c = client ?: return
+        channelsJob?.cancel()
         channels = Load.Loading
-        viewModelScope.launch {
-            channels = runCatching { c.channels(m) }.fold({ Load.Ready(it) }, { Load.Failed(errorOf(it)) })
+        channelsJob = viewModelScope.launch {
+            val result = runCatching { c.channels(m) }
+            ensureActive()
+            channels = result.fold({ Load.Ready(it) }, { Load.Failed(errorOf(it)) })
             val list = channels.valueOrNull.orEmpty()
-            if (mode == m && (channelId == null || list.none { it.id == channelId })) list.firstOrNull()?.let { selectChannel(it) }
+            if (channelId == null || list.none { it.id == channelId }) list.firstOrNull()?.let { selectChannel(it) }
         }
     }
 
@@ -459,7 +552,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         page = p
         when (p) {
             Page.HISTORY -> refreshHistory()
-            Page.SETTINGS -> viewModelScope.launch { refreshAuth() }
+            Page.SETTINGS -> {
+                viewModelScope.launch { refreshAuth() }
+                if (update == UpdateUi.Idle) checkUpdate()
+            }
             Page.COMPANION -> viewModelScope.launch { refreshCompanion() }
             Page.SEARCH -> if (search.suggest.hot.isEmpty()) loadSuggest()
             Page.FEED -> Unit
@@ -471,7 +567,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun ensureFeed(m: Mode, channel: String) {
         val key = feedKey(m, channel)
         val st = feeds[key]
-        if (st == null || st.load is Load.Failed) loadFeed(m, channel, st?.filter ?: emptyMap())
+        if (st == null || st.load is Load.Failed || (m == Mode.HONGGUO && channel == "track")) {
+            loadFeed(m, channel, st?.filter ?: emptyMap())
+        }
     }
 
     fun reloadFeed() {
@@ -513,7 +611,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (feeds[key] !== pending) return@launch
             val merged = if (next == null) pageNow else pageNow.copy(items = pageNow.items + next.items, nextCursor = next.nextCursor, hasMore = next.hasMore)
             feeds[key] = st.copy(load = Load.Ready(merged))
-            shortQueue?.let { q -> if (q.feedKey == key && next != null) shortQueue = q.copy(cards = q.cards + next.items) }
+            playbackQueue?.let { q -> if (q.feedKey == key && next != null) playbackQueue = q.append(next.items) }
         }
     }
 
@@ -537,12 +635,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- opening things
 
-    /** OK on a card. [list] is its row/grid, used as the vertical feed or live channel list. */
+    /** OK on a card. [list] is its row or grid, used for adjacent videos or live channels. */
     fun openCard(card: MediaCard, list: List<MediaCard> = listOf(card), feedKey: String? = null) {
+        if (card.reservationOnly()) {
+            showToast("这部短剧还未上线")
+            return
+        }
         restoreFocusKey = lastFocusKey
         when (openActionFor(card)) {
             OpenAction.DETAIL -> openDetail(card)
             OpenAction.LONG_PLAYER -> {
+                val cards = list.filter { openActionFor(it) == OpenAction.LONG_PLAYER }.ifEmpty { listOf(card) }
+                playbackQueue = PlaybackQueue(cards, cards.indexOf(card).coerceAtLeast(0), feedKey)
                 playOrigin = card
                 play(requestFor(card), live = false)
             }
@@ -553,10 +657,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 play(requestFor(card), live = true)
             }
             OpenAction.SHORT_FEED -> {
-                val cards = list.ifEmpty { listOf(card) }
-                shortQueue = ShortQueue(cards, cards.indexOf(card).coerceAtLeast(0), feedKey)
+                val cards = list.filterNot { it.reservationOnly() }.ifEmpty { listOf(card) }
+                playbackQueue = PlaybackQueue(cards, cards.indexOf(card).coerceAtLeast(0), feedKey)
                 intent(UiIntent.PlayShort)
-                playShortCurrent()
+                playQueuedCard()
             }
         }
     }
@@ -684,10 +788,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- vertical feed ---
 
-    private fun playShortCurrent() {
-        val q = shortQueue ?: return
+    private fun playQueuedCard() {
+        val q = playbackQueue ?: return
         playOrigin = q.current
-        resolve(requestFor(q.current))
+        resolve(queuedRequestFor(q.current))
+    }
+
+    /** A quality picked while playing a queue carries to the next card from the same source. */
+    private fun queuedRequestFor(card: MediaCard): PlayRequest {
+        val now = playback.request
+        return requestFor(card).copy(quality = now?.quality?.takeIf { now.source == card.source }.orEmpty())
     }
 
     /** ↑/↓ in the vertical stage: a drama steps episodes, a feed steps videos. */
@@ -697,26 +807,40 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             episodeStep(delta)
             return
         }
-        val q = shortQueue ?: return
-        val i = q.index + delta
-        if (i !in q.cards.indices) {
-            showToast(if (delta > 0) "没有更多了" else "已经是第一个")
-            return
+        stepQueue(delta)
+    }
+
+    private fun videoStep(delta: Int) {
+        val session = playback.session ?: return
+        if (session.episodes.size > 1) episodeStep(delta) else stepQueue(delta)
+    }
+
+    private fun stepQueue(delta: Int) {
+        val now = playbackQueue ?: return
+        val q = now.step(delta)
+        if (q != null) {
+            playbackQueue = q
+            playQueuedCard()
         }
-        shortQueue = q.copy(index = i)
-        playShortCurrent()
-        val key = q.feedKey
-        if (key != null && i >= q.cards.size - 3) {
+        // Near the end, and at it too: a page that brought nothing playable (图文 are left out) or had not come
+        // yet left ↓ only saying 没有更多了, with the list stuck at a card or two (#267).
+        val at = q ?: now
+        val key = at.feedKey
+        if (key != null && (q != null || delta > 0) && at.index >= at.cards.size - 3) {
             val (m, ch) = key.split('/', limit = 2)
             Mode.fromId(m)?.let { loadMore(it, ch) }
+        }
+        if (q == null) {
+            val more = delta > 0 && key != null && feeds[key]?.load?.valueOrNull?.hasMore == true
+            showToast(if (delta < 0) "已经是第一个" else if (more) "正在加载更多…" else "没有更多了")
         }
     }
 
     /** Resolves the next video in the background so ↓ starts at once. */
     private fun prefetchNext() {
-        val q = shortQueue ?: return
+        val q = playbackQueue ?: return
         val next = q.cards.getOrNull(q.index + 1) ?: return
-        val req = requestFor(next)
+        val req = queuedRequestFor(next)
         val key = keyOf(req)
         if (prefetched.containsKey(key)) return
         val c = client ?: return
@@ -753,7 +877,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun authorIdOf(s: PlaySession): String =
-        shortQueue?.current?.takeIf { it.id == s.id }?.authorId ?: ""
+        playbackQueue?.current?.takeIf { it.id == s.id }?.authorId ?: ""
 
     private fun actionToast(action: InteractAction, a: dev.margbug.mydouyin.tv.core.PlayActions) = when (action) {
         InteractAction.LIKE -> if (a.liked) "已点赞" else "已取消点赞"
@@ -797,60 +921,57 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- search
 
-    fun typeKey(key: String) {
-        search = when (search.layout) {
-            KeyboardLayout.T9 -> search.copy(t9Digits = search.t9Digits + key)
-            KeyboardLayout.LETTERS -> search.copy(text = search.text + key)
-        }
-        loadSuggest()
-    }
-
-    fun backspace() {
-        search = when (search.layout) {
-            KeyboardLayout.T9 -> search.copy(t9Digits = search.t9Digits.dropLast(1))
-            KeyboardLayout.LETTERS -> search.copy(text = search.text.dropLast(1))
-        }
-        loadSuggest()
-    }
-
-    fun setSearchText(text: String) {
-        search = search.copy(text = text, t9Digits = "")
-        loadSuggest()
-    }
-
+    /** An on-screen key or a remote's number key: types it, or opens its T9 letter picker. */
+    fun pressKey(key: String) = edit(search.press(key))
+    fun pickLetter(char: String) = edit(search.pick(char))
+    fun cancelPick() = edit(search.cancelPick())
+    fun backspace() = edit(search.backspace())
+    fun setSearchText(text: String) = edit(search.withText(text))
     fun clearInput() = setSearchText("")
+    fun toggleKeyboard() = edit(search.toggleLayout())
 
-    fun toggleKeyboard() {
-        search = search.copy(layout = if (search.layout == KeyboardLayout.T9) KeyboardLayout.LETTERS else KeyboardLayout.T9, text = "", t9Digits = "")
+    private fun edit(next: SearchUi) {
+        val typed = next.text != search.text
+        search = next
+        if (typed) loadSuggest()
     }
 
     private var suggestJob: Job? = null
+    private var searchJob: Job? = null
 
     private fun loadSuggest() {
         val c = client ?: return
         val q = search.text
+        val currentMode = mode
         suggestJob?.cancel()
         suggestJob = viewModelScope.launch {
             delay(250)
-            runCatching { c.suggest(q) }.onSuccess { search = search.copy(suggest = it) }
+            runCatching { c.suggest(q, currentMode) }.onSuccess {
+                ensureActive()
+                search = search.withSuggest(it)
+            }
         }
     }
 
-    /** Words offered next to the keyboard: suggestions, then hot and recent, filtered by the T9 digits. */
-    fun candidates(): List<String> {
-        val s = search
-        val pool = (s.suggest.suggestions + s.suggest.recent + s.suggest.hot).distinct()
-        return if (s.layout == KeyboardLayout.T9 && s.t9Digits.isNotEmpty()) pool.filter { T9.matches(s.t9Digits, it) } else pool
-    }
-
-    fun submitSearch(query: String) {
+    fun submitSearch(query: String, allSources: Boolean = false) {
         val q = query.trim()
         if (q.isEmpty()) return
+        runSearch(SearchSubmission(q, if (allSources) null else mode))
+    }
+
+    fun retrySearch() {
+        search.submission?.let { runSearch(it.copy(load = Load.Loading)) }
+    }
+
+    private fun runSearch(submission: SearchSubmission) {
         val c = client ?: return
-        search = search.copy(submitted = q, results = Load.Loading)
-        viewModelScope.launch {
-            val r = runCatching { c.search(q) }
-            if (search.submitted == q) search = search.copy(results = r.fold({ Load.Ready(it) }, { Load.Failed(errorOf(it)) }))
+        searchJob?.cancel()
+        search = search.copy(submission = submission)
+        searchJob = viewModelScope.launch {
+            val result = runCatching { c.search(submission.query, submission.mode) }
+            ensureActive()
+            val load = result.fold({ Load.Ready(it) }, { Load.Failed(errorOf(it)) })
+            search = search.copy(submission = submission.copy(load = load))
             loadSuggest()
         }
     }
@@ -879,6 +1000,73 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 .onFailure(::showError)
         }
+    }
+
+    // ---------------------------------------------------------------- app update (#304)
+
+    var update by mutableStateOf<UpdateUi>(UpdateUi.Idle)
+        private set
+    private var updateJob: Job? = null
+
+    fun checkUpdate() {
+        val c = client ?: return
+        if (update is UpdateUi.Checking || update is UpdateUi.Downloading) return
+        update = UpdateUi.Checking
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch {
+            update = runCatching { c.checkUpdate(Build.SUPPORTED_ABIS.toList()) }
+                .fold(::checked) { UpdateUi.Failed("检查失败：" + errorOf(it).message) }
+        }
+    }
+
+    /** Downloads the found release's APK, following the core's progress, then opens the installer. */
+    fun downloadUpdate() {
+        val c = client ?: return
+        val u = update.release ?: return
+        if (update is UpdateUi.Downloading) return
+        update = UpdateUi.Downloading(u, 0, 0)
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch {
+            var d = runCatching { c.startUpdateDownload(u.asset) }
+                .getOrElse { update = UpdateUi.Failed("下载失败：" + errorOf(it).message, u); return@launch }
+            while (true) {
+                update = downloadStep(u, d)
+                if (d.state != "downloading") break
+                delay(500)
+                d = runCatching { c.updateDownload() }
+                    .getOrElse { update = UpdateUi.Failed("下载失败：" + errorOf(it).message, u); return@launch }
+            }
+            installUpdate()
+        }
+    }
+
+    fun cancelUpdate() {
+        val c = client ?: return
+        val u = update.release ?: return
+        updateJob?.cancel()
+        update = UpdateUi.Found(u)
+        viewModelScope.launch { runCatching { c.cancelUpdateDownload() } }
+    }
+
+    /** Opens the system installer on the checked APK, or asks for the permission Android 8 wants first. */
+    fun installUpdate() {
+        val r = update as? UpdateUi.Ready ?: return
+        val app = getApplication<Application>()
+        update = when {
+            !ApkInstall.allowed(app) -> r.copy(needsPermission = true)
+            ApkInstall.start(app, File(r.path)) -> r.copy(needsPermission = false)
+            else -> UpdateUi.Failed("这台设备没有系统安装器，打不开安装包", r.update)
+        }
+    }
+
+    fun allowInstalls() {
+        if (!ApkInstall.openPermissionSettings(getApplication())) showToast("请在系统设置 → 安全里允许 MyDouyin 安装未知应用")
+    }
+
+    /** Back from the system page that grants the install permission: carry on installing. */
+    fun onResumed() {
+        val r = update as? UpdateUi.Ready ?: return
+        if (r.needsPermission && ApkInstall.allowed(getApplication())) installUpdate()
     }
 
     // ---------------------------------------------------------------- settings & accounts
@@ -917,15 +1105,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 login = login?.copy(start = Load.Failed(errorOf(it)))
                 return@launch
             }
-            login = login?.copy(start = Load.Ready(start))
+            var code = start
+            login = login?.copy(start = Load.Ready(code))
             val deadline = SystemClock.uptimeMillis() + start.expiresInSec * 1000L
+            var interval = start.pollIntervalSec.coerceAtLeast(2) * 1_000L
             while (SystemClock.uptimeMillis() < deadline) {
-                delay(2_000)
+                delay(interval)
+                if (SystemClock.uptimeMillis() >= deadline) break
                 val poll = runCatching { c.qrPoll(m, start.sessionId) }.getOrElse {
                     if (it is CancellationException) throw it
                     null
                 } ?: continue
-                login = login?.copy(message = poll.message.ifEmpty { pollLabel(poll.status) })
+                if (poll.slowDown) interval += 5_000
+                if (poll.qrUrl.isNotEmpty()) code = code.copy(qrUrl = poll.qrUrl)
+                login = login?.copy(start = Load.Ready(code), message = poll.message.ifEmpty { pollLabel(poll.status) }, retry = poll.dead)
                 if (poll.done) {
                     showToast("${m.fallbackLabel} 登录成功 ${poll.account}")
                     refreshAuth()
@@ -934,9 +1127,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     closeLogin()
                     return@launch
                 }
-                if (poll.dead) break
+                if (poll.dead) return@launch
             }
-            login = login?.copy(message = "二维码已过期，按 OK 刷新")
+            login = login?.copy(message = "二维码已过期", retry = true)
         }
     }
 
@@ -988,10 +1181,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    var accountMode by mutableStateOf(Mode.YOUTUBE)
+        private set
+
+    fun openAccount(m: Mode) {
+        accountMode = m
+        intent(UiIntent.OpenModal(ModalKind.LOGOUT))
+    }
+
     fun logout(m: Mode) {
         val c = client ?: return
         viewModelScope.launch {
             runCatching { c.logout(m) }.onSuccess {
+                if ((remote as? RemoteState.Modal)?.kind == ModalKind.LOGOUT) closeModal()
                 showToast("已退出 ${m.fallbackLabel}")
                 refreshAuth()
                 loadModes()
@@ -1000,7 +1202,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun openPhoneRemote() = intent(UiIntent.OpenModal(ModalKind.PHONE_REMOTE))
+    fun openPhoneRemote() {
+        intent(UiIntent.OpenModal(ModalKind.PHONE_REMOTE))
+        refreshRemoteUrl()
+    }
+
+    /** The core finds the TV's LAN address again: Wi-Fi may have come up or changed since it started (#306). */
+    fun refreshRemoteUrl() {
+        val c = client ?: return
+        viewModelScope.launch { runCatching { c.health() }.onSuccess { if (it.remoteWebUrl.isNotEmpty()) remoteWebUrl = it.remoteWebUrl } }
+    }
     fun closeModal() = intent(UiIntent.CloseModal)
 
     // ---------------------------------------------------------------- companion
@@ -1015,7 +1226,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val c = client ?: return
         peers = Load.Loading
         viewModelScope.launch {
-            val wifi = getApplication<Application>().getSystemService(WifiManager::class.java)
+            val appContext = getApplication<Application>().applicationContext
+            val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             val lock = runCatching { wifi?.createMulticastLock("mydouyin-companion")?.apply { setReferenceCounted(false); acquire() } }.getOrNull()
             try {
                 peers = runCatching { c.discoverCompanions() }.fold({ Load.Ready(it) }, { Load.Failed(errorOf(it)) })

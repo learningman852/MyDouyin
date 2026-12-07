@@ -36,7 +36,7 @@ class CoreException(val status: Int, val detail: ErrorDetail) :
 internal class WebAuthCookie(val name: String, val value: String)
 
 /**
- * Typed client for the Go core's loopback API (docs/tv-core-contract.md §6).
+ * Typed client for the Go core's loopback API (routes verified by internal/core/contract_test.go).
  * Every `/api/v1` request carries `Authorization: Bearer <token>`.
  */
 class CoreClient(
@@ -78,6 +78,15 @@ class CoreClient(
     // --- modes & browsing ---
 
     suspend fun health(): Health = get(v1("health"))
+
+    // --- app update (#304) ---
+
+    /** [abis] is Build.SUPPORTED_ABIS, preferred first; the core picks the APK for them. */
+    suspend fun checkUpdate(abis: List<String>): TvUpdate = get(v1("update").addQueryParameter("abis", abis.joinToString(",")))
+    suspend fun startUpdateDownload(asset: String): TvDownload = post(v1("update", "download"), mapOf("asset" to asset))
+    suspend fun updateDownload(): TvDownload = get(v1("update", "download"))
+    suspend fun cancelUpdateDownload(): TvDownload = send("DELETE", v1("update", "download"))
+
     suspend fun modes(): List<ModeInfo> = get<ModesResponse>(v1("modes")).modes
     suspend fun channels(mode: Mode): List<ChannelTab> = get<ChannelsResponse>(v1("modes", mode.id, "channels")).channels
 
@@ -102,15 +111,15 @@ class CoreClient(
 
     // --- search ---
 
-    suspend fun search(query: String, mode: Mode? = null, cursor: String = ""): SearchResponse =
+    suspend fun search(query: String, mode: Mode?, cursor: String = ""): SearchResponse =
         get(
             v1("search").addQueryParameter("q", query)
                 .addQueryParameter("mode", mode?.id ?: "all")
                 .addQueryParameter("cursor", cursor),
         )
 
-    suspend fun suggest(query: String, mode: Mode? = null): SuggestResponse =
-        get(v1("search", "suggest").addQueryParameter("q", query).addQueryParameter("mode", mode?.id ?: "all"))
+    suspend fun suggest(query: String, mode: Mode): SuggestResponse =
+        get(v1("search", "suggest").addQueryParameter("q", query).addQueryParameter("mode", mode.id))
 
     /** Deletes one recent query, or all of them when [query] is empty. */
     suspend fun deleteRecent(query: String = "") {

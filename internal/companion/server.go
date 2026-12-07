@@ -82,7 +82,8 @@ type Server struct {
 	codeExp  time.Time
 	codeMiss int
 	nonces   map[string]time.Time
-	streams  map[string]map[chan Event]struct{} // device id -> its open event streams
+	streams  map[string]map[chan Event]context.CancelFunc // device id -> its open event streams
+	grants   map[string]map[int]time.Time                 // device id -> loopback port the engine handed it -> expiry
 
 	ln   net.Listener
 	srv  *http.Server
@@ -91,7 +92,7 @@ type Server struct {
 
 // NewServer loads the pairings in cfg.StateDir.
 func NewServer(cfg ServerConfig, h Handlers) *Server {
-	s := &Server{cfg: cfg, h: h, nonces: map[string]time.Time{}, streams: map[string]map[chan Event]struct{}{}}
+	s := &Server{cfg: cfg, h: h, nonces: map[string]time.Time{}, streams: map[string]map[chan Event]context.CancelFunc{}, grants: map[string]map[int]time.Time{}}
 	if b, err := os.ReadFile(s.statePath()); err == nil {
 		_ = json.Unmarshal(b, &s.state)
 	}
@@ -198,20 +199,22 @@ func (s *Server) Forget(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.state.Devices, id)
+	s.closeStreamsLocked(id)
 	return s.saveLocked()
+}
+
+func (s *Server) closeStreamsLocked(id string) {
+	for _, cancel := range s.streams[id] {
+		cancel()
+	}
+	delete(s.streams, id)
 }
 
 // Online is how many TVs hold an event stream open.
 func (s *Server) Online() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	n := 0
-	for _, subs := range s.streams {
-		if len(subs) > 0 {
-			n++
-		}
-	}
-	return n
+	return len(s.streams)
 }
 
 // Handoff sends h to every connected TV and says how many got it.
@@ -270,6 +273,16 @@ func (s *Server) routes() http.Handler {
 
 var errUnpaired = errors.New("设备未配对或配对已失效")
 
+// statusError carries an explicit HTTP status from an authed handler so
+// validation (400) or auth failures do not fall through to 502 Bad Gateway.
+type statusError struct {
+	status int
+	err    error
+}
+
+func (e statusError) Error() string { return e.err.Error() }
+func (e statusError) Unwrap() error { return e.err }
+
 func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 	var req PairRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil || req.DeviceID == "" || len(req.Pub) != 32 {
@@ -305,6 +318,7 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	s.closeStreamsLocked(req.DeviceID)
 	s.state.Devices[req.DeviceID] = Device{ID: req.DeviceID, Name: req.DeviceName, Key: hex.EncodeToString(key), PairedAt: time.Now()}
 	err = s.saveLocked()
 	s.mu.Unlock()
@@ -377,7 +391,15 @@ func (s *Server) authed(fn func(r *http.Request, d Device, body []byte) (any, er
 		}
 		v, err := fn(r, d, body)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
+			status := http.StatusBadGateway
+			var se statusError
+			switch {
+			case errors.As(err, &se):
+				status = se.status
+			case errors.Is(err, errUnpaired):
+				status = http.StatusUnauthorized
+			}
+			http.Error(w, err.Error(), status)
 			return
 		}
 		out, err := seal(key, dirResponse, v)
@@ -447,29 +469,42 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key, _ := hex.DecodeString(d.Key)
-	conn, err := websocket.Accept(w, r, nil)
-	if err != nil {
-		return
-	}
+	// Register before Accept: the TV counts itself online once the upgrade
+	// answers, so a Handoff from then on must find this stream.
 	ch := make(chan Event, 16)
 	s.mu.Lock()
-	if s.streams[d.ID] == nil {
-		s.streams[d.ID] = map[chan Event]struct{}{}
+	// The device may have been forgotten or paired again since verify.
+	if current, ok := s.state.Devices[d.ID]; !ok || current.Key != d.Key {
+		s.mu.Unlock()
+		http.Error(w, errUnpaired.Error(), http.StatusUnauthorized)
+		return
 	}
-	s.streams[d.ID][ch] = struct{}{}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	if s.streams[d.ID] == nil {
+		s.streams[d.ID] = map[chan Event]context.CancelFunc{}
+	}
+	s.streams[d.ID][ch] = cancel
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
 		delete(s.streams[d.ID], ch)
+		if len(s.streams[d.ID]) == 0 {
+			delete(s.streams, d.ID)
+		}
 		s.mu.Unlock()
 	}()
-	ctx := conn.CloseRead(r.Context())
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow()
+	ctx = conn.CloseRead(ctx)
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			conn.Close(websocket.StatusNormalClosure, "")
 			return
 		case ev := <-ch:
 			b, err := seal(key, dirResponse, ev)
@@ -490,9 +525,10 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// engine forwards a TV's TVBox engine call to the desktop's engine. The
-// tvbox package calls it as plain HTTP, so the device's engine key in the
-// path is its credential.
+// engine forwards a TV's TVBox engine call to the desktop's engine, and
+// under LoopbackSegment relays the desktop loopback URLs the engine handed
+// out. The tvbox package calls it as plain HTTP, so the device's engine key
+// in the path is its credential.
 func (s *Server) engine(w http.ResponseWriter, r *http.Request) {
 	if s.h.EngineURL == nil {
 		http.Error(w, "电脑端没有安卓源引擎", http.StatusNotFound)
@@ -500,16 +536,20 @@ func (s *Server) engine(w http.ResponseWriter, r *http.Request) {
 	}
 	got := r.PathValue("key")
 	s.mu.Lock()
-	ok := false
-	for _, d := range s.state.Devices {
+	device := ""
+	for id, d := range s.state.Devices {
 		key, _ := hex.DecodeString(d.Key)
 		if subtle.ConstantTimeCompare([]byte(engineKey(key)), []byte(got)) == 1 {
-			ok = true
+			device = id
 		}
 	}
 	s.mu.Unlock()
-	if !ok {
+	if device == "" {
 		http.Error(w, errUnpaired.Error(), http.StatusUnauthorized)
+		return
+	}
+	if seg, _, _ := strings.Cut(r.PathValue("rest"), "/"); seg == LoopbackSegment {
+		s.loopback(w, r, device)
 		return
 	}
 	base, err := s.h.EngineURL(r.Context())
@@ -522,13 +562,23 @@ func (s *Server) engine(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+	if isLoopbackHost(target.Hostname()) {
+		s.grantPort(device, target.Port())
+	}
 	rest := "/" + r.PathValue("rest")
-	rp := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
-		pr.SetURL(target)
-		pr.Out.URL.Path = strings.TrimRight(target.Path, "/") + rest
-		pr.Out.URL.RawPath = ""
-		pr.Out.Host = target.Host
-	}}
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.URL.Path = strings.TrimRight(target.Path, "/") + rest
+			pr.Out.URL.RawPath = ""
+			pr.Out.Host = target.Host
+			pr.Out.Header.Set("Accept-Encoding", "identity")
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			s.grantFrom(device, resp, false)
+			return nil
+		},
+	}
 	rp.ServeHTTP(w, r)
 }
 

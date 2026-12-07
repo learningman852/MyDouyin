@@ -465,7 +465,6 @@ func newRRTestApp(t *testing.T, svc rr.Service, openFn func(ctx context.Context,
 		posted:       make(chan func(), 128),
 		settingsFile: settingsPath,
 		volume:       1,
-		speed:        1,
 		newRRService: func(rr.Config) rr.Service { return svc },
 		openRRStream: openFn,
 	})
@@ -527,7 +526,6 @@ func TestRRModeSwitchPersistenceAndSuspend(t *testing.T) {
 		posted:       make(chan func(), 128),
 		settingsFile: settingsPath,
 		volume:       1,
-		speed:        1,
 		newRRService: func(rr.Config) rr.Service {
 			initCalls++
 			return svc
@@ -2075,5 +2073,48 @@ func TestRRLiveAVFoundationPlayback(t *testing.T) {
 		time.Since(t2).Round(time.Millisecond), lv.Position().Round(time.Millisecond), lv.Seeking())
 	if lv.Position() < 115*time.Second {
 		t.Fatalf("seek did not reach ~120s: pos=%v seeking=%v", lv.Position(), lv.Seeking())
+	}
+}
+
+// A failed hot search waits for a root re-click instead of restarting every
+// frame.
+func TestRRHotSearchFailureWaitsForRetry(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	calls := 0
+	svc := &stubRRService{
+		hotSearchFn: func(context.Context) ([]rr.HotSearchItem, error) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			return nil, errors.New("network down")
+		},
+	}
+	hotCalls := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return calls
+	}
+	a, tt, _ := newRRTestApp(t, svc, nil)
+	a.switchMode(modeRenren)
+	pump := func() {
+		for range 20 {
+			select {
+			case fn := <-a.posted:
+				fn()
+			case <-time.After(10 * time.Millisecond):
+			}
+			tt.Frame()
+		}
+	}
+
+	pump()
+	if got := hotCalls(); got != 1 {
+		t.Fatalf("hot search calls after a failure = %d, want 1", got)
+	}
+	a.rrSelectRoot(a.rr.root)
+	pump()
+	if got := hotCalls(); got != 2 {
+		t.Fatalf("hot search calls after a root re-click = %d, want 2", got)
 	}
 }

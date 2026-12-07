@@ -1,5 +1,71 @@
 # PROGRESS
 
+## Windows 红果拖进度条无效（#310）、切回前台画面卡（#313）没复现（2026-12-07）
+
+- **测了什么**：MSI（Windows 11 22621，Intel Arc + RTX 4070 Laptop）上：① 窗口里用 Media Engine 播 ffmpeg 造的 CENC 加密 MP4、真实红果一集（1080P hvc1，本机放和直连红果 CDN 两种），走 #223 的 MP4 拆轨，拖到 20 s / 40%、+5 s、−10 s、2 倍速，0.1 s 内落到目标，`split sound to` 跟着走；② 编出本仓库的真 App（单独的 APPDATA，复制 Mac 上的红果设备与会话），打开真实剧集，走 `hgSeek` 和 V/方向键同一条 `seekBy`，开着 AI 字幕自动启用，都正常；③ 同进程开一个更大的窗口盖住播放窗口并抢走焦点 10 s，再切回，帧率约 58/s 不掉、画面位置一直走。
+- **差在哪**：两位报告者都是 Windows 11 26300（26H2），MSI 是 22621；#258 也是 26300，报告者说开系统代理时 MF 连本地回环地址都受代理支配。#310 的报告者同时配了 AI 字幕（#314）。这几项在 MSI 上都没法照搬，没有找到代码里的根因，没改播放逻辑。
+- **加了什么**：Media Engine 把一次拖动吞掉（1.5 s 后画面还在原处）时，app.log 记一行 `player: a seek to … had not landed after 1.5 s: the picture at …, MP4 split / segment split / the sound with the picture`。等数据时 MF 会直接报目标位置，这种情况不记（那是转圈，不是「没反应」）。正常拖动和卡数据的拖动在 MSI 上都核对过不会误记；真正被吞的拖动在 MSI 上造不出来，这一行没有实际触发过。
+- **要报告者给的**：升级后复现一次，贴「复制诊断信息」里的这一行；再试关掉系统代理是否就好；和 v0.2.89（#223 拆轨之前）对比一下进度条。
+
+## 红果短剧下载的已知局限（2026-12-07，#315）
+
+- **做法**：红果的集作为「下载列表」里的第三种任务（`platformHongguo`，`internal/app/hg_download.go`），和抖音/TikTok 共用取消、重试、在文件夹中显示、清除记录和 `douyin-downloads.json`。每次下载都重新 `ResolvePlayback`（地址会过期），经 `media.ExposeProxy` 拿到和外部播放同一份解密后的流（加密单文件 MP4 解密并做 HEVC Level 修正；DASH 合成分片 MP4），写 `.part`，收全后改名；失败或取消删 `.part`。只有账号本来能播的集拿得到地址，没有绕过任何付费或鉴权。
+- **入口**：播放栏「下载这一集」图标（排在最后，栏窄时最先让位）、红果播放页的 V 键、选集抽屉「下载全部」（逐集排队，显示「下载中 X/N · 取消」，跳过已在「下载」里的集）、红果侧栏「下载列表」。文件在 `下载/<剧名>/第001集.mp4`，剧名去掉 Windows/macOS 不允许的字符、结尾的点和空格、设备名，最长 80 字。
+- **验证到哪一步**：单测覆盖文件名、跳过已下载、取消不留文件、短包不落盘，以及用 ffmpeg 造的 CENC 加密 MP4 经真实代理下载后画面、声音解码 md5 和明文一致（Mac 和 MSI Windows 都跑过）。真实红果一集（1080P，hvc1+AAC，7.3 MB）在 Mac 上经 `hgSaveEpisode` 下载，解码 md5 和 `ffmpeg -decryption_key` 解原文件一致。界面只在 headless 渲染里看过浅色主题，没在真窗口里点过，也没看深色主题。
+- **没做的**：没有断点续传，中断后从头下；清晰度用当时播放的那档，重启后从列表重试按「智能」；同名的两部剧会进同一个文件夹，集号相同的会被当成已下载跳过；DASH（独立音轨）路径没用真实红果流下载过（抽样里没遇到 DASH）。
+
+## Windows Source Reader 打开回环地址的已知局限（2026-12-07，#314）
+
+- **改了什么**：MyDouyin 自己用 Source Reader 打开本地代理地址的地方（AI 实时字幕取音频、红果/抖音 MP4 拆轨的声音、DASH 拆轨的 `audio.ts`）以前走 `MFCreateSourceReaderFromURL`，按浏览器代理设置联网；mygo 的 Media Engine 从 `eeb28452` 起对回环地址不走代理，这几处没有。现在回环地址经 `IMFSourceResolver::CreateObjectFromURL` 打开，属性里放一个 `MFNET_PROXYSETTING_NONE` 的代理定位器工厂（`internal/media/mf_loopback_windows.go`）。AI 字幕打不开音频时不再一律报「无法解码此音轨」，只有 MF 读到了却不支持的格式才这么说，连不上报「无法读取当前视频的音频…」，HRESULT 记进 app.log。
+- **验证到哪一步**：MSI（Windows 11 22621）上新路径确实调用了工厂；字幕相关测试、Source Reader 测试全过；红果真实一集在窗口里拆轨播放、拖动、±5/10 秒都正常。新单测在原代码上红（连不上被报成「无法解码此音轨」）、新代码上绿。**22621 本来就不对 127.x 走代理**，连手动指定一个不存在的代理都照样能读，所以「系统代理导致 Source Reader 读不到」在这台机器上复现不了，是按 #258 和 MS 文档（HTTP 默认用浏览器代理）推断的。#258 的报告者在 26300 上说 mygo 的同类修复对 Media Engine 没生效，这次的修复在 26300 上管不管用也没验证，要等 #314 报告者升级后看 app.log 里的 `AI subtitles:` 行。
+
+## macOS MyBili 2.5× / 3× 的已知局限（2026-12-07，#284）
+
+- **根因**：macOS 上 B 站 DASH 原本经代理转成 HLS（fMP4 分轨，无 I 帧列表）交给 AVPlayer。AVPlayer 对这种 HLS 的 `canPlayFastForward` 为 false，倍速超过 2× 就停（rate 回 0），`poll` 的「停了就重启」每次只往前推一点，画面约每秒 1 张。ffmpeg 自己切的普通 HLS 同样如此，和代理无关。实测：同一片子渐进 MP4、单个分片 MP4 文件在 3× 都是每秒约 90 张不同画面。
+- **改法**：DASH 点播在 macOS 改由 `AVMutableComposition` 拼两条轨，代理把每条轨整个当文件给（`video.mp4` / `audio.mp4`，就是原来的 `serveM4S`，加密轨照旧边读边解）；文件里的 hev1/dvhe 改名成 hvc1/dvh1，否则 AVFoundation 当文件播不出画面（HLS 时接受 hev1）。拼不起来（拿不到轨道）时退回原来的 HLS。
+- **验证到哪一步**：本机（Apple Silicon，macOS 27.2）用 ffmpeg 造的 H.264、HEVC hvc1、HEVC hev1、AV1、E-AC-3、FLAC、10 分钟长片，3× 都是每秒约 90 张不同画面、时钟 3.00×；原生 AVPlayerLayer 路径（不取像素）rate=3、时钟 3.00×。真实 B 站访客 DASH（480P，只给到 avc1）3 个视频：修复前 3× 每秒 0–1.3 张、有一个直接 20 秒无画面；修复后 75–90 张。没用登录账号的 1080P/4K/HDR、杜比视界和真 HEVC/AV1 线上流测过；没在 App 界面里点着看，也没听声音是否跟画面对齐。
+- **同样的限制还在**：YouTube（SABR 转 HLS）、人人、MyTV 等走 AVPlayer HLS 的点播，在 macOS 选 2.5× / 3× 应该也会这样（推断：普通 HLS 对照组同样失败），这次没改。它们不是整文件，要另想办法。
+- **合成要做的**：开播时用已弃用但仍可用的同步 `tracksWithMediaType:` 读轨道。响度均衡沿用 HLS 时的做法（不挂 tap）。
+- **合成的代价（2026-12-07，#303）**：上面「本机 7–80 ms」只对短片成立。AVFoundation 拿分片 MP4 当文件时会把整条轨从头读到尾才交出轨道（文件末尾补 `mfra` 也一样，只有非分片 MP4 只读文件头）。#303 那条 31 分钟 480P 视频：合成 9 s、起播前下 114 MB；HLS 0.3–0.5 s、0.6 MB；登录后的 1080P/4K 只会更久，原先 12 s 一档的超时还会逐档降清晰度。所以 0.2.90、0.2.91 的 MyBili 长视频在 macOS 起播很慢。现在默认仍走 HLS，只在 B 站倍速高于 2× 时用合成：打开时已高于 2× 就直接合成（每档等 90 s），播放中调到高于 2× 就在原位重开一次，画面上显示「正在准备 2 倍以上倍速…」，要等整条轨下完。常用 2.5× / 3× 的人每个视频仍会等这么久，要根治得让代理自己读出各分片的 moof 拼成普通 MP4 的 moov（未做）。
+
+## 4K 超分与插帧的已知局限（2026-12-05，#185）
+
+- **做的是交给外部播放器**：红果播放栏的「外部播放」把这一集经本机代理解密后交给 mpv / PotPlayer / IINA / VLC，从内置播放器停下的地方接着播（`internal/app/ext_player.go`）。设置 → 红果短剧里选播放器、填启动参数，mpv 有三个预设：RTX 超分（`--vf=d3d11vpp=scale=2:scaling-mode=nvidia`，只有 Windows）、Anime4K 着色器、SVP 插帧（`--input-ipc-server`）。Windows 上 SVP 自带的 mpv（`SVP 4\mpv64\mpv.exe`）会单独列出来。
+- **内置播放器做不了的原因**：Windows 上 mygo 的 `ui/video/mf_windows.go` 用 IMFMediaEngine 帧服务模式，每帧用 `TransferVideoFrame` 按片源原尺寸（`GetNativeVideoSize`）转成 BGRA 共享纹理，再由 mygo 的渲染器缩放。整条管线没有 ID3D11VideoProcessor，RTX VSR 要在 `VideoProcessorBlt` 之前对处理器调 `VideoProcessorSetStreamExtension`（NVIDIA 的私有 GUID），只能在 mygo 里新建一个视频处理器替掉这一步，改的是 mygo 模块，不在本仓库。macOS 上 AVPlayerLayer 自己画帧，要做 MetalFX 超分得改用 AVPlayerItemVideoOutput 取帧再送 Metal，也是重写渲染。插帧要拿连续的解码帧做光流并改输出帧率，两边的系统播放器都不交出帧，纯 Go 里也没有能实时跑的光流实现。
+- **验证到哪一步**：参数位置和预设有单测；加密流用 ffmpeg 造了 CENC 加密 MP4，经 `media.ExposeProxy` 解密后用 `BuildExternalPlayerArgs` 起 ffprobe 逐帧解，60/60 帧、无报错（直接读加密文件有 9 行解码错误）。没用真红果流走过，没在 RTX 显卡、装了 SVP 或 Anime4K 的机器上看过画面；MSI（RTX 4070）可以去测 RTX 超分预设。
+- **范围**：只接了红果。MyTV 本来就有外部播放；B站和 YouTube 是音视频分轨（YouTube 还是 SABR），人人、抖音没接。启动参数对 macOS 的 .app（IINA、VLC.app）不生效，它们走 `open -a`。
+- **播放栏变挤**：红果播放栏多了「外部播放」和「分屏」两个图标，按宽度预算排在小窗前后；1100 宽的窗口开着选集时，清晰度那一格会先让出来。
+
+## 分屏的已知局限（2026-12-05，#166）
+
+- **两栏是两个模式**：每个模式只有一份状态（`a.hg`、`a.bili`…），副栏就是把一个模式留着不挂起，只画它的播放器和一条控制栏（`internal/app/split.go`）。所以同一个模式开不了两路（两个红果、两个抖音号都不行），也只有两格，没做 3/4 格和「场景」保存。
+- **抖音、TikTok 只能放主栏**：短视频共用 `a.pages`、`a.paused` 和直播间 WebView，有 24 处 `isShortVideo()` 按 `a.mode` 判断。副栏只放红果、B站（点播和直播）、YouTube、人人、影视。主栏是抖音时点「交换主副栏」，抖音会停掉，副栏变空，在主栏选好后点「固定到分屏」放回去，抖音再从原处打开。
+- **副栏只有播放器**：播放暂停、上一集下一集、静音、时间。没有弹幕、进度条拖动、清晰度和倍速；要这些就交换到主栏。快捷键仍只管主栏。副栏不封顶 1080P，两路 4K 硬解没在弱显卡上试过。
+- **音量一份，静音两份**：音量大小两栏共用；主栏的静音就是原来的静音按钮（`a.muted`），副栏的在副栏标题栏，交换时静音跟着内容走。
+- **主栏变窄时**：各模式按 `a.roomSize` 排版（窗口宽乘主栏比例），侧边抽屉在换栏后按新宽度重新决定开不开。主栏窄于约 600 时，抖音顶栏的搜索框会压住左边的品牌字。只用 headless Tester 和假播放器验证了布局、静音、换集、交换和关闭后释放；没在真窗口里同时放过两路 AVPlayer / Media Foundation，Windows 只做了交叉编译和 vet。
+
+## 抖音多账号的已知局限（2026-12-05，#167）
+
+- **每个账号一个 WebView Session**：账号列表存在 `Douyin/accounts.json`，各账号的 cookie 和 localStorage（含 ticket guard 签名密钥）放在各自的 mygo Session 里（`internal/app/dy_accounts.go`）。升级前的那个登录还在默认 Session，资料载入后自动记成第一个账号，不用搬数据。`Douyin/cookies.json` 和 `guard.json` 只镜像当前账号，伴侣同步和 TV 端读到的也是当前账号。
+- **macOS 13 及更早**：mygo 的命名 Session 在这些系统上只存在内存里，App 退出后新加的账号会丢登录，切过去会弹扫码。默认 Session 里的老账号不受影响。只在 macOS 27 上跑过单测和渲染，没在 macOS 13 上实测。
+- **没在真账号上切换过**：切换、添加、移除的界面和状态清理用单测和 headless 渲染验证，没用两个真抖音账号扫码切换过，也没验证切换后点赞、评论这类经页面写入的请求不会让会话失效。Windows 只做了交叉编译和 vet。
+- **切换时丢掉没上报的观看记录**：和退出登录一样，切换时上一个账号还没上报给抖音的观看记录直接丢弃，不会算到下一个账号头上。
+
+## AI 实时字幕的已知局限（2026-12-04，#132）
+
+- 直播通过首批分段与当时的播放器时钟对齐，之后按分段序号接续。字幕延迟包含分段、转写和翻译时间。用本地 FLV 和 MPEG-TS 直播流验证了出音频，尚未在真实直播间测量字幕与画面的偏差。
+- PCM 能量门限会跳过静音和低能量底噪，服务返回高 `no_speech_prob` 的段也会被丢弃。有声背景音乐和人声仍可能同时触发转写。只返回纯文本的接口按整块音频显示字幕。
+- macOS 通过 HTTP 读取普通 MP4 音频时要求源站支持字节范围。Linux 需要系统 GStreamer 和对应的音频解码插件。
+- Windows Media Foundation 已通过零 CGO 交叉编译。MSI 的 SSH 连接超时，尚未实机验证。Linux GStreamer 的原生解码与定位在 arm64 Linux 来宾系统验证，amd64 完成了零 CGO 交叉编译。
+
+## YouTube 固定画质、默认剧场、前贴片倒计时与后台更新的已知局限（2026-12-04，#128 #129 #130 #131）
+
+- **前贴片没法真跳过（#129）**：广告本来就没播，SABR 每次请求都把广告槽报成「拒绝」（`internal/media/sabr.go` 的 `adSkips`）。剩下的等待是 YouTube 服务器给的 backoff，时长约为广告长度的 0.8 倍（[yt-dlp #14646](https://github.com/yt-dlp/yt-dlp/issues/14646)、[iter.ca](https://iter.ca/post/yt-adblock/)），等待期间服务器不给任何正片分段，所以也没法在等的时候预取正片。网上流传的 `contentPlaybackContext.isInlinePlaybackNoAd: true` 已经失效：2026-12-04 用 WEB 客户端对 dQw4w9WgXcQ 请求 `/youtubei/v1/player`，带不带这个参数都返回 `SLOT_TRIGGER_EVENT_BEFORE_CONTENT` 的前贴片槽；另外 4 条视频直接要求人机验证，没测到。这次只做了倒计时和进度条，没在 App 里用真带广告的视频看过倒计时。
+- **重启后只回到长视频（#131）**：B 站、YouTube、红果、人人、影视的播放页会按 hub 时间线记的位置重新打开；抖音、TikTok 的推荐流和各家直播间只回到原来的模式。参数往返（`--resume=<源>:<ID>`）用假播放器测过，没用正式签名的更新包走过一次真重启。
+- **装好后不马上重启时**：mygo 的 `Install` 不影响正在运行的 App。macOS 是退出后由辅助进程换包；Windows 是运行中就把文件换掉，旧进程继续跑。Windows 上换完文件后长时间继续播放有没有问题，没实测。
+- **双击切剧场会先闪一下暂停（#130）**：第一下单击照常暂停，第二下恢复播放再切剧场，和 YouTube 网页一样。测试里的 Tester 只发单击，双击没在真窗口里点过。
+- **固定 2K、4K 要有 AV1 硬解**：没有 AV1 硬解的电脑选不到 2K、4K，固定成 4K 时按 1080P 播，画质菜单里会写「本片没有 4K，已回退到 1080P」。
+
 ## R2 连不上时回退 GitHub 的已知局限（2026-12-04，#87）
 
 - **只在连接出错时回退**：更新检查、更新下载、引擎清单和引擎安装包连 `dl.imclawd.tech` 出错（如运营商 reset）时，改从 GitHub Release 的 `latest/download/<同名文件>` 再取一次（`internal/netproxy/mirror.go`）。R2 返回 4xx/5xx 不回退；连接被吞、一直没响应时，mygo 30 秒的响应头超时可能先到，也不回退。本机用造出来的 reset 验证过：清单和 12 MB 安装包都从 GitHub 取到，大小与清单一致。报告者那边的运营商没实测，GitHub 在他那边能不能直连不知道。
@@ -86,7 +152,7 @@
 ### 抖音 MP4 拆轨后的对照结果
 
 - 抖音普通点播在 Windows 上启用独立音轨。只处理 `moov` 在预读头内、恰有一条视频和一条 AAC 音轨的渐进式 MP4。其他视频沿用原播放器。
-- 独立音轨由 mygo/audio 保调变速。Media Foundation 引擎没有保调选项，倍速时音调跟着升（#78）。原先只拆不超过 16 MiB 的文件，压缩块缓存是 8 格的数组，从不淘汰。现在缓存改为最多保留 8 块（16 MiB），按最近读取淘汰，大文件也能拆轨。往回跳到已淘汰的块时重新下载。MSI 上一个 23 MB、60 秒的 H.264/AAC 文件已确认拆轨，声音播放器开了保调，速度为 2.000。SSH 下没有窗口取帧，MF 画面时钟不走，所以还没测到实际出声的音高。红果、B 站、YouTube 和 MyTV 的直链 MP4 仍由 Media Foundation 合轨播放，倍速会变调。
+- 独立音轨由 mygo/audio 保调变速。Media Foundation 引擎没有保调选项，倍速时音调跟着升（#78）。原先只拆不超过 16 MiB 的文件，压缩块缓存是 8 格的数组，从不淘汰。现在缓存改为最多保留 8 块（16 MiB），按最近读取淘汰，大文件也能拆轨。往回跳到已淘汰的块时重新下载。MSI 上一个 23 MB、60 秒的 H.264/AAC 文件已确认拆轨，声音播放器开了保调，速度为 2.000。SSH 下没有窗口取帧，MF 画面时钟不走，所以还没测到实际出声的音高。B 站、YouTube 和 MyTV 的直链 MP4 仍由 Media Foundation 合轨播放，倍速会变调；红果见下方 #223。
 - 环回代理给 MF 的 MP4 把音轨 `trak` 改成等长 `free`。独立音频解码器读同一路由的原始头，两边共用按需读取的 2 MiB 压缩数据块。MSI 上两个读取方若只共享原先的 256 KiB 预读头，9,314,865 字节的素材会产生 18,367,586 字节的上游响应。共用压缩块时是 9,347,633 字节、6 个请求，原播放器是 9,314,865 字节、1 个请求。多出的 32 KiB 来自取消预读请求时已经发出的数据。
 - MSI 交互桌面用合成 540×960、30 fps H.264/AAC 素材交替跑五组。每个模拟 CDN 请求先等 30 毫秒，响应限速 8 MiB/s。从请求到首帧的中位数为 376 → 402 毫秒。切到 2× 后的最长帧间隔中位数为 79 → 34 毫秒，恢复 1× 时为 78 → 36 毫秒。
 - 两次切速、跳转和循环后都测到 WASAPI 有输出。正常播放及两次切速时，两路时钟的最大偏差为 88 毫秒，跳到 14.237 秒并稳定后为 11–13 毫秒。四次寻址解码出首个样本的时间戳领先目标 8–19 毫秒。尚未用报告者的片源、App 按键或音画标记实测。
@@ -102,9 +168,18 @@
 - **实测都是在 MSI 桌面会话里用探针跑的 `OpenVideoWithOptions` + 每帧 `Sync`**，和 App 的调用一样，但没有在 Windows App 界面里点着 MyTV 播过。非凡资源的 CDN 在 MSI 上 403，经 Mac 转发后测的。
 - **Windows 上 `TestSABRPlaysBeforeTheOpeningAnswerEnds`、`TestSABRProxyFMP4AndSeek` 原本就失败**（改动前的 HEAD 在 MSI 上同样失败），与这次无关。
 
+## Windows 红果倍速保调的已知局限（2026-12-06，#223）
+
+- **红果 DASH（独立音轨，主力路径）已拆**：MF 播 `video-only.m3u8`（只有画面的 fMP4），声音走 `audio.ts?from=i`（音轨解密后按 sidx 子段封成只含 AAC 的 MPEG-TS），由和 MyTV 同一个 `splitDecoder` 解码、mygo/audio 保调变速。原合轨 `stream.m3u8` 不变：开播时画面或首帧声音任一打不开就直接播合轨；播放中声音解码失败、输出设备出错或画面报错，`restoreNative` 从当前位置换回合轨，只试一次。
+- **未加密的红果单文件 MP4** 打开了 `SplitMP4Audio`，复用抖音的 MP4 拆轨：只有 URL 扩展名是 `.mp4`、`moov` 在前、一条视频一条 AAC 的才会拆，其余照旧合轨。真实红果单文件的 URL 形态没核对过。
+- **加密单文件 CENC MP4 也拆了（2026-12-07，v0.2.88 后的复测）**：上面「主力是 DASH」的判断是错的。2026-12-07 用 App 自己的 `ResolvePlayback` 抽了 23 部剧、46 集（每部第 1 集和中间一集），全部是加密单文件 MP4（`cenc-aes-ctr`，没有 `dynamic_audio_list`），没有一集走到 DASH，所以 v0.2.88 上所有剧倍速仍然变调。抽 8 部看解密后的结构，全都是 `moov` 在前的渐进式 MP4（不是 fMP4），一条 hvc1 视频加一条 AAC-LC 立体声，单段 elst，现有 MP4 拆轨能直接接受。现在 CENC 路由的 `mp4Split` 从 `cencPlan.serve` 读解密后的字节（`cencPlan.openRange`），文件头在 `newCENCPlan` 已缓存的前缀里，不多发请求；HEVC Level 降级和 `stream.mp4` 走的是同一段代码。真实 3 集在 Mac 上核对过：代理给的 `audio-source.mp4` 解出的 PCM 和 `ffmpeg -decryption_key` 解原文件的 md5 一致，`video-only.mp4` 只剩 hevc 一条流、逐帧 md5 一致。分片的 CENC fMP4 和 Source Reader 兜底仍不走这条拆轨（后者本来就是 mygo/audio 保调）。**没在 Windows 上听过**，复跑步骤同下。
+- **音画对齐靠时间线推算，没在 Windows 实测**：`audio.ts` 的起点按音轨 sidx 的最早呈现时间减去 elst 偏移算（和合轨时两条轨用的时间线相同），假定 MF 报出的画面位置就是这条时间线。MSI 本次离线（SSH 超时），没在 Windows 上听过声音、测过音画差，也没测切速停顿。只验证了代理输出（单测）、Windows amd64/arm64 测试程序交叉编译和 `go vet`。
+- **复跑步骤**：MSI 上设 `MYDOUYIN_VIDEO_DIAG=1` 打开红果任意一集，日志不应出现 `DASH split video open` / `DASH split audio`；切 2× 听音调，拖进度、暂停、静音、调音量、切集各试一次；让输出设备出错（比如拔掉正在用的 USB 耳机，未验证这样能触发 `audio.Err`）时，应出现 `split sound failed, restoring native playback` 并继续出声。
+
 ## 抖音分享给朋友、红果分类「全部」的已知局限（2026-12-03，#53 #55）
 
 - **分享名单只取一页，最多 50 人**：`ShareFriends` 调 `im/spotlight/relation` 时用 `count=50`，没翻页。实测账号只返回 13 人、`has_more` 为 0，所以多于 50 人时接口怎么翻页、抖音面板会不会列更多，都没验证过。
+- **分享名单里的群聊没在真群上试过**（2026-12-04，#134）：顺序照网页版来，最近分享过的人和群、`sorted_info` 里的人和群、互关、单向关注、其他；群名和群头像用 IM 的 `get_info_list`（命令 610）按会话短 ID 查，退出的、被封的（`a:s_banned`）、群类型 1021 的不列。测试账号没有群，610 只在单聊会话上实测过（只给短 ID 和类型就能查到），群这一类型的返回和 `ShareTo` 在面板里按群名找行都没在真数据上跑过；`sorted_info` 也一直为空。私信里的群聊（群名、群头像、每条消息的发送人 `sec_sender`）同样只按 IM SDK 的 protobuf 定义写了，没见过真群的数据。
 - **没有真的发出过一条分享**：新的找人代码是在 ego 浏览器的真实抖音页面上跑的，把最后的「点分享」换成了「返回找到的那一行」（改过名的靠头像 1 秒找到，第 13 个靠滚动 2 秒找到，不存在的人报「面板里没有」）。点下去之后读发送结果的那段没改，也没再跑。App 后台隐藏网页里面板会不会自己收起没测过；收起了会重新悬停打开。
 - **按头像认人，前提是对方没同时换头像**：面板里的名字是抖音网页的旧缓存（头像是不是也会旧没确认），改名的同时又换了头像的人可能还是找不到，这时提示「抖音的分享面板里没有某某」。
 - **红果「全部…」那一项是 App 自己补的**：服务器的分类行里没有「不选」这一项，所以第一项不是值为空时，就在最前面补一个，名字用这一行的名字（「全部主题」）；行名不是「全部」开头的，补上「全部」二字。选了它就不带这一行的条件，实测接口照常返回。
@@ -113,6 +188,8 @@
 
 - 报告者在 Windows 10 + AMD RX 5700 XT 上对照同一个已修正 HEVC Level 的文件，Media Engine 返回 `0xc00d36b4`，Source Reader 能正常出画。MSI 的 RTX 4070 两条路径都能打开同一红果样本，本次改动仍需在报告者的 AMD 机器上确认。
 - 红果点播遇到 `0xc00d5212` 或 `0xc00d36b4` 会先用 Source Reader 重试同一清晰度。回退支持 MP4 和双轨 DASH，要先把当集写成临时 MP4，下载上限为 45 秒和 512 MiB，关闭播放器会清理文件。设备仍需有能解码片源的 Media Foundation 解码器。
+- 0.2.80 上 RX 6750 GRE 的回退打开了临时文件，但一直不出帧，进程 CPU 为 0。根因没有找到：MSI（RTX 4070 + Intel Arc）上用同一条 App 流程和真实加密样片（含单声道 44.1k 音轨、续播 seek）都正常出画，手头没有 AMD 卡。已知的结构差别只有一个：报告能出画的 RX 5700 XT 补丁是一开始就走 Source Reader，0.2.80 则先让 Media Engine 失败再回退。所以 Source Reader 播起来过一次后，设置里记 `hgSourceReader`，之后（包括重启后）直接用 Source Reader，不再先试 Media Engine，也不用 Media Engine 预热；Source Reader 打不开而 Media Engine 能播时清掉这条记录。只在 Source Reader 真播起来后才记，没装 HEVC 扩展时两者都失败，一键安装、一键修复的引导照常出现。
+- 回退各步（拒绝原因、写入字节与耗时、文件尺寸与时长、首帧耗时、失败原因）写进 app.log；Source Reader 单次读取超过 5 秒会记一行，读完再记一次总耗时，用来定位「零 CPU 卡住」卡在首帧、seek 后还是播放中。这些行在 AMD 机器上的结果还没拿到。
 
 ## 红果「刷剧」与老板键的已知局限（2026-12-03，#47 #48）
 

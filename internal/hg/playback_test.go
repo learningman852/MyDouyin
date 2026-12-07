@@ -27,7 +27,7 @@ func newHermeticPlaybackClient(t *testing.T, cfg Config, apiURL string) *Client 
 	}
 	c.fallbackBase = apiURL
 	c.sdk, err = sdk.NewClient(sdk.Options{
-		Transport:      newDirectTransport(),
+		Transport:      newSDKTransport(true),
 		ProfileStore:   c.profiles,
 		APIOrigin:      apiURL,
 		RegisterOrigin: apiURL,
@@ -41,6 +41,11 @@ func newHermeticPlaybackClient(t *testing.T, cfg Config, apiURL string) *Client 
 
 func simpleVideoModelJSON(t *testing.T, streamURL string) string {
 	t.Helper()
+	return videoModelJSON(t, streamURL, "h264")
+}
+
+func videoModelJSON(t *testing.T, streamURL, codec string) string {
+	t.Helper()
 	return mustJSON(t, map[string]any{
 		"video_id":       "v-test",
 		"video_duration": 60,
@@ -50,7 +55,7 @@ func simpleVideoModelJSON(t *testing.T, streamURL string) string {
 				"main_url": streamURL,
 				"video_meta": map[string]any{
 					"definition": "720p",
-					"codec_type": "h264",
+					"codec_type": codec,
 					"vwidth":     720,
 					"vheight":    1280,
 					"bitrate":    1200000,
@@ -167,6 +172,73 @@ func TestResolvePlaybackFallsBackToVideoTabOnEmpty200(t *testing.T) {
 		if v := vtHeaders.Get(forbidden); v != "" {
 			t.Fatalf("video_tab GET sent forbidden header %s=%q", forbidden, v)
 		}
+	}
+}
+
+// #141: video_tab answers with bytevc2 only, which Windows cannot decode,
+// where legacy answers the same episode with a codec it can. An empty codec
+// stands for a route answering an empty 200, as for a device the gateway no
+// longer accepts: that has to surface as the gateway error, whose reset-device
+// button gets v5_player's bytevc1 back, not as the codec failure.
+func TestResolvePlaybackSkipsRouteWithOnlyUndecodableStreams(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		v5Codec     string
+		legacyCodec string
+		wantURL     string
+	}{
+		{"later route decodable", "", "bytevc1", "https://cdn.example/legacy-720.mp4"},
+		{"no route decodable", "bytevc2", "bytevc2", "https://cdn.example/v5-720.mp4"},
+		{"device rejected by the gateway", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const epID = "7100000000000703"
+			apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case strings.Contains(r.URL.Path, "device_register"):
+					_, _ = w.Write([]byte(`{"device_id":7100000000000001,"install_id":7200000000000001,"device_id_str":"7100000000000001","install_id_str":"7200000000000001"}`))
+				case r.URL.Path == defaultV5PlayerPath:
+					if tc.v5Codec == "" {
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+					_, _ = w.Write([]byte(mustJSON(t, map[string]any{"code": 0, "data": map[string]any{"video_model_data": map[string]any{
+						epID: map[string]any{"video_model": videoModelJSON(t, "https://cdn.example/v5-720.mp4", tc.v5Codec)},
+					}}})))
+				case r.URL.Path == defaultVideoTabPath:
+					_, _ = w.Write([]byte(mustJSON(t, map[string]any{"code": 0, "data": map[string]any{"video_model_data": map[string]any{
+						epID: map[string]any{"video_model": videoModelJSON(t, "https://cdn.example/video-tab-720.mp4", "bytevc2")},
+					}}})))
+				case r.URL.Path == defaultLegacyPath:
+					if tc.legacyCodec == "" {
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+					_, _ = w.Write([]byte(mustJSON(t, map[string]any{"code": 0, "data": map[string]any{
+						"video_model": videoModelJSON(t, "https://cdn.example/legacy-720.mp4", tc.legacyCodec),
+					}})))
+				default:
+					_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
+				}
+			}))
+			defer apiSrv.Close()
+
+			c := newHermeticPlaybackClient(t, Config{ProfileDir: t.TempDir(), Direct: true, PlaybackConfigURL: "-"}, apiSrv.URL)
+			pb, err := c.ResolvePlayback(context.Background(), epID)
+			if tc.wantURL == "" {
+				if info := ClassifyError(err); !info.CanResetDevice {
+					t.Fatalf("ResolvePlayback = %+v, %v; want the gateway error offering a device reset", pb.Streams, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ResolvePlayback error = %v", err)
+			}
+			if len(pb.Streams) != 1 || pb.Streams[0].URL != tc.wantURL {
+				t.Fatalf("streams = %+v, want only %s", pb.Streams, tc.wantURL)
+			}
+		})
 	}
 }
 

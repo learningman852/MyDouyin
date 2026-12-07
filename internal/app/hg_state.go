@@ -235,6 +235,7 @@ type hgApp struct {
 	filterGenre        string
 	filterRows         []hg.FilterRow
 	filterSelected     map[string]string
+	filterFolded       bool // the rows folded to one of what is picked, for more of the grid (#155)
 	filterResult       *hgSeriesList
 	filterPanelLoaded  bool
 	filterPanelLoading bool
@@ -266,6 +267,7 @@ type hgApp struct {
 	hot          hg.HotSearch
 	hotLoaded    bool
 	hotLoading   bool
+	hotFailed    bool // waits for hgRetryIfErrored, not the next frame
 	sugs         []string
 	sugFor       string
 	sugSeq       int
@@ -426,6 +428,7 @@ func (a *app) hgPop() {
 		return
 	}
 	last := a.hg.stack[len(a.hg.stack)-1]
+	leftFeed := last.kind == hgPagePlayer && a.hg.player != nil && a.hg.player.feed
 	if last.kind == hgPagePlayer {
 		a.hgStopPlayer()
 	}
@@ -440,7 +443,11 @@ func (a *app) hgPop() {
 	a.hg.stack[len(a.hg.stack)-1] = nil
 	a.hg.stack = a.hg.stack[:len(a.hg.stack)-1]
 	if a.hg.root == hgRootFeed && len(a.hg.stack) == 0 {
-		a.hg.root = a.hg.feedFrom
+		if leftFeed {
+			a.hg.root = a.hg.feedFrom
+		} else { // back from 看完整 (#251): 刷剧 again on the drama it left
+			a.hgFeedEnsure()
+		}
 	}
 }
 
@@ -557,6 +564,10 @@ func (a *app) hgRetryIfErrored() {
 		return
 	}
 	h := a.hg
+	if h.hotFailed {
+		h.hotFailed = false
+		a.hgLoadHotSearch()
+	}
 	if p := h.top(); p != nil {
 		switch p.kind {
 		case hgPageSearch:
@@ -696,7 +707,7 @@ func (a *app) hgLoadDiscover(channel string, reset bool) {
 
 func (a *app) hgLoadHotSearch() {
 	h := a.hg
-	if h == nil || h.svc == nil || h.hotLoaded || h.hotLoading {
+	if h == nil || h.svc == nil || h.hotLoaded || h.hotLoading || h.hotFailed {
 		return
 	}
 	h.hotLoading = true
@@ -710,6 +721,7 @@ func (a *app) hgLoadHotSearch() {
 				return
 			}
 			h.hotLoading = false
+			h.hotFailed = err != nil
 			if err == nil {
 				h.hot = hot
 				h.hotLoaded = true
@@ -762,6 +774,16 @@ func (a *app) hgSuggest() {
 }
 
 func (a *app) hgSearch(query string) {
+	a.hgSearchWithFilter(query, hg.SearchAll, false)
+}
+
+// hgSearchFiltered opens hgPageSearch directly on filter without dispatching an
+// intermediate hg.SearchAll request first.
+func (a *app) hgSearchFiltered(query string, filter hg.SearchFilter) {
+	a.hgSearchWithFilter(query, filter, true)
+}
+
+func (a *app) hgSearchWithFilter(query string, filter hg.SearchFilter, forceFilter bool) {
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return
@@ -776,8 +798,15 @@ func (a *app) hgSearch(query string) {
 		p = &hgPage{kind: hgPageSearch}
 		h.stack = append(h.stack, p)
 	} else if p.search.query == q {
+		if forceFilter && p.search.filter != filter {
+			a.hgSetSearchFilter(p, filter)
+		}
 		l := p.search.active()
-		if !l.loaded || l.err.Kind != hg.ErrKindNone {
+		if l == nil {
+			l = newHGSeriesList()
+			p.search.results[p.search.filter] = l
+		}
+		if !l.loading && (!l.loaded || l.err.Kind != hg.ErrKindNone) {
 			a.hgLoadSearch(p)
 		}
 		return
@@ -788,7 +817,8 @@ func (a *app) hgSearch(query string) {
 	p.title = "搜索：" + q
 	p.search = &hgSearchState{
 		query:   q,
-		results: map[hg.SearchFilter]*hgSeriesList{hg.SearchAll: newHGSeriesList()},
+		filter:  filter,
+		results: map[hg.SearchFilter]*hgSeriesList{filter: newHGSeriesList()},
 		ctx:     ctx,
 		cancel:  cancel,
 	}
@@ -834,8 +864,10 @@ func (a *app) hgLoadSearch(p *hgPage) {
 				return
 			}
 			l.loaded = true
-			l.appendUnique(page.Items)
-			l.hasMore = page.HasMore && page.Cursor != "" && page.Cursor != cursor
+			added := l.appendUnique(page.Items)
+			// Past a few pages 红果 answers the same results again, still
+			// saying has_more: a page with nothing new ends the list.
+			l.hasMore = page.HasMore && page.Cursor != "" && page.Cursor != cursor && added > 0
 			l.cursor = page.Cursor
 			if cursor == "" && l.hasMore && a.mode == modeHongguo && h.top() == p && s.filter == filter {
 				a.hgLoadSearch(p)
@@ -1256,7 +1288,7 @@ func (a *app) hgPrefetchDetailTargetEpisode(p *hgPage) {
 	p.prefetchEpID = ep.ID
 	p.prefetchBusy = true
 	gen, epID, svc, quality := p.prefetchGen, ep.ID, h.svc, a.quality
-	prewarm := a.win != nil && a.openHGStream == nil
+	prewarm := a.win != nil && a.openHGStream == nil && !a.hgSourceReader
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), hgRequestTimeout)
 		pb, err := svc.ResolvePlayback(ctx, epID)
@@ -1480,6 +1512,13 @@ func mergeHGSeries(base, detail hg.Series) hg.Series {
 	if len(detail.Tags) > 0 {
 		out.Tags = detail.Tags
 	}
+	if detail.RelatedNovel != nil {
+		rn := *detail.RelatedNovel
+		if len(detail.RelatedNovel.Tags) > 0 {
+			rn.Tags = append([]string(nil), detail.RelatedNovel.Tags...)
+		}
+		out.RelatedNovel = &rn
+	}
 	return out
 }
 
@@ -1663,9 +1702,9 @@ func (a *app) hgLoadPersonWorks(p *hgPage, reset bool) {
 			}
 			l.loaded = true
 			l.err = hg.ErrorInfo{}
-			l.appendUnique(page.Items)
+			added := l.appendUnique(page.Items)
 			nextCursor := page.Cursor
-			l.hasMore = page.HasMore && nextCursor != "" && nextCursor != cursor
+			l.hasMore = page.HasMore && nextCursor != "" && nextCursor != cursor && added > 0 // as hgLoadSearch
 			l.cursor = nextCursor
 		})
 	}()

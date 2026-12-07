@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,10 +21,11 @@ import (
 	"time"
 
 	"github.com/beilunyang/openhongguo/adapters/filestore"
-	"github.com/beilunyang/openhongguo/adapters/httptransport"
 	"github.com/beilunyang/openhongguo/sdk"
 	"github.com/beilunyang/openhongguo/sdk/model"
 	"github.com/egoist/mygo/ui/video"
+
+	"douyin/internal/netproxy"
 )
 
 func TestSearchSendsCategoryAndCursor(t *testing.T) {
@@ -41,7 +45,7 @@ func TestSearchSendsCategoryAndCursor(t *testing.T) {
 	}))
 	defer srv.Close()
 	sc, err := sdk.NewClient(sdk.Options{
-		Transport: newDirectTransport(), ProfileStore: newProfileStore(""),
+		Transport: newSDKTransport(true), ProfileStore: newProfileStore(""),
 		APIOrigin: srv.URL, RegisterOrigin: srv.URL,
 	})
 	if err != nil {
@@ -177,7 +181,7 @@ func TestResolvePlaybackFallsBackToRemoteSigner(t *testing.T) {
 	}))
 	defer apiSrv.Close()
 
-	tr := newDirectTransport()
+	tr := newSDKTransport(true)
 	c, err := New(Config{ProfileDir: dir, SignerURL: signerSrv.URL, SignerToken: "tok-123", Direct: true, PlaybackConfigURL: "-"})
 	if err != nil {
 		t.Fatal(err)
@@ -241,7 +245,7 @@ func TestDirectTransportBypassesProxyAndMatchesContract(t *testing.T) {
 	t.Setenv("no_proxy", "")
 
 	// Non-direct transport respects HTTP_PROXY for non-loopback destinations.
-	nonDirect := httptransport.New()
+	nonDirect := newSDKTransport(false)
 	proxyResp, err := nonDirect.Do(context.Background(), &sdk.Request{
 		Method: http.MethodGet,
 		URL:    "http://hg-proxy-check.invalid/probe",
@@ -257,7 +261,7 @@ func TestDirectTransportBypassesProxyAndMatchesContract(t *testing.T) {
 	}
 
 	// Direct transport must have Proxy == nil and must not send requests to HTTP_PROXY.
-	direct := newDirectTransport().(*rawHTTPTransport)
+	direct := newSDKTransport(true)
 	if direct.client.Transport.(*http.Transport).Proxy != nil {
 		t.Fatal("direct transport Proxy is non-nil, want nil")
 	}
@@ -822,7 +826,7 @@ func TestUpcomingSeriesAndSeasonsBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.sdk, err = sdk.NewClient(sdk.Options{
-		Transport:      newDirectTransport(),
+		Transport:      newSDKTransport(true),
 		ProfileStore:   filestore.New(filepath.Join(t.TempDir(), defaultProfileFile)),
 		APIOrigin:      apiSrv.URL,
 		RegisterOrigin: apiSrv.URL,
@@ -850,6 +854,69 @@ func TestUpcomingSeriesAndSeasonsBoundary(t *testing.T) {
 	}
 	if !seasons[1].IsUpcoming() || seasons[1].Current || seasons[1].DisplayStatus() != "待上线" {
 		t.Fatalf("season[1] = %+v, want upcoming 待上线", seasons[1])
+	}
+}
+
+func TestResetDeviceUsesSystemProxyUnlessDirect(t *testing.T) {
+	for _, name := range []string{"HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"} {
+		t.Setenv(name, "")
+	}
+	const host = "log5-applog-lq.fqnovel.com"
+	var proxyHits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect && r.Host == host+":443" {
+			proxyHits.Add(1)
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+	if err := netproxy.SetRuntimeSystemProxy(proxy.URL); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = netproxy.SetRuntimeSystemProxy("") })
+
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	tr := original.(*http.Transport).Clone()
+	dial := tr.DialContext
+	var directHits atomic.Int32
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == proxy.Listener.Addr().String() {
+			return dial(ctx, network, addr)
+		}
+		directHits.Add(1)
+		return nil, &net.DNSError{IsNotFound: true, Name: "private-dns-value"}
+	}
+	http.DefaultTransport = tr
+	var logs bytes.Buffer
+	previousLog := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previousLog) })
+
+	cfg := Config{PlaybackConfigURL: "-"}
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ResetDevice(t.Context()); !errors.Is(err, sdk.ErrTransport) {
+		t.Fatalf("expected the fake proxy's registration failure, got %v", err)
+	}
+	if proxyHits.Load() == 0 || directHits.Load() != 0 {
+		t.Fatalf("system mode sent %d CONNECT requests and %d direct dials", proxyHits.Load(), directHits.Load())
+	}
+	before := proxyHits.Load()
+	cfg.Direct = true
+	if err := c.Reconfigure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ResetDevice(t.Context()); !errors.Is(err, sdk.ErrTransport) {
+		t.Fatalf("expected the direct DNS failure, got %v", err)
+	}
+	if proxyHits.Load() != before || directHits.Load() == 0 {
+		t.Fatalf("direct mode sent %d more CONNECT requests and %d direct dials", proxyHits.Load()-before, directHits.Load())
+	}
+	if got := logs.String(); !strings.Contains(got, host+" (proxy=direct): DNS name not found") || strings.Contains(got, "private-dns-value") {
+		t.Fatalf("expected a redacted DNS diagnostic, got %q", got)
 	}
 }
 
@@ -946,7 +1013,7 @@ func TestResolvePlaybackRemoteFallbackSurvivesSlowLocalTimeout(t *testing.T) {
 		apiSrv.Close()
 	}()
 
-	tr := newDirectTransport()
+	tr := newSDKTransport(true)
 	c, err := New(Config{ProfileDir: dir, SignerURL: signerSrv.URL, Direct: true, PlaybackConfigURL: "-"})
 	if err != nil {
 		t.Fatal(err)
@@ -1013,7 +1080,7 @@ func TestCorruptedDeviceProfileAutoRecovers(t *testing.T) {
 	}
 	c.fallbackBase = apiSrv.URL
 	c.sdk, err = sdk.NewClient(sdk.Options{
-		Transport:      newDirectTransport(),
+		Transport:      newSDKTransport(true),
 		ProfileStore:   newProfileStore(profilePath),
 		APIOrigin:      apiSrv.URL,
 		RegisterOrigin: apiSrv.URL,
@@ -1150,4 +1217,141 @@ func TestMapFilterRowsLeadsWithNoChoice(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v\nwant %+v", got, want)
 	}
+}
+
+func TestMapSeriesDetailRelatedNovel(t *testing.T) {
+	t.Run("populated novel prefers Novel.BookID and trims fields", func(t *testing.T) {
+		got := mapSeriesDetail(&model.Series{
+			SeriesSummary:      model.SeriesSummary{ID: "s-1", Title: "短剧A", EpisodeCount: 60},
+			RelatedNovelBookID: "7100000000009999",
+			Novel: &model.Novel{
+				BookID:     " 7100000000002001 ",
+				Title:      " 原著小说 ",
+				ShortTitle: " 短名 ",
+				Status:     model.NovelFinished,
+				Tags:       []string{" 悬疑 ", "", "穿越", "悬疑"},
+				Reads:      959435,
+				CoverURL:   " https://media.invalid/novel.jpg ",
+			},
+		})
+		want := &RelatedNovel{
+			BookID:     "7100000000002001",
+			Title:      "原著小说",
+			ShortTitle: "短名",
+			Status:     int(model.NovelFinished),
+			Tags:       []string{"悬疑", "穿越"},
+			Reads:      959435,
+			CoverURL:   "https://media.invalid/novel.jpg",
+		}
+		if !reflect.DeepEqual(got.RelatedNovel, want) {
+			t.Fatalf("RelatedNovel = %+v, want %+v", got.RelatedNovel, want)
+		}
+	})
+
+	t.Run("novel without BookID falls back to RelatedNovelBookID", func(t *testing.T) {
+		got := mapSeriesDetail(&model.Series{
+			SeriesSummary:      model.SeriesSummary{ID: "s-2", Title: "短剧B", EpisodeCount: 20},
+			RelatedNovelBookID: " 7100000000002002 ",
+			Novel: &model.Novel{
+				BookID: "   ",
+				Title:  " 回退书名 ",
+				Status: model.NovelOngoing,
+			},
+		})
+		want := &RelatedNovel{
+			BookID: "7100000000002002",
+			Title:  "回退书名",
+			Status: int(model.NovelOngoing),
+		}
+		if !reflect.DeepEqual(got.RelatedNovel, want) {
+			t.Fatalf("RelatedNovel = %+v, want %+v", got.RelatedNovel, want)
+		}
+	})
+
+	t.Run("RelatedNovelBookID-only fallback marks status unknown", func(t *testing.T) {
+		got := mapSeriesDetail(&model.Series{
+			SeriesSummary:      model.SeriesSummary{ID: "s-3", Title: "短剧C", EpisodeCount: 10},
+			RelatedNovelBookID: " 7100000000002003 ",
+		})
+		want := &RelatedNovel{
+			BookID: "7100000000002003",
+			Status: -1,
+		}
+		if !reflect.DeepEqual(got.RelatedNovel, want) {
+			t.Fatalf("RelatedNovel = %+v, want %+v", got.RelatedNovel, want)
+		}
+		raw, err := json.Marshal(got.RelatedNovel)
+		if err != nil {
+			t.Fatalf("json.Marshal(RelatedNovel): %v", err)
+		}
+		if string(raw) != `{"book_id":"7100000000002003","status":-1}` {
+			t.Fatalf("json = %s, want omitempty fields excluded", raw)
+		}
+	})
+
+	t.Run("nil, empty, whitespace, and zero IDs produce nil RelatedNovel", func(t *testing.T) {
+		cases := []*model.Series{
+			nil,
+			{SeriesSummary: model.SeriesSummary{ID: "s-empty"}},
+			{SeriesSummary: model.SeriesSummary{ID: "s-ws"}, RelatedNovelBookID: " \t "},
+			{SeriesSummary: model.SeriesSummary{ID: "s-zero"}, RelatedNovelBookID: "0"},
+			{SeriesSummary: model.SeriesSummary{ID: "s-novel-empty"}, Novel: &model.Novel{BookID: "0", Title: "无ID"}},
+		}
+		for i, in := range cases {
+			got := mapSeriesDetail(in)
+			if got.RelatedNovel != nil {
+				t.Fatalf("case %d: RelatedNovel = %+v, want nil", i, got.RelatedNovel)
+			}
+		}
+		raw, err := json.Marshal(mapSeriesDetail(&model.Series{SeriesSummary: model.SeriesSummary{ID: "s-empty"}}))
+		if err != nil {
+			t.Fatalf("json.Marshal(Series): %v", err)
+		}
+		if strings.Contains(string(raw), "related_novel") {
+			t.Fatalf("json unexpectedly included related_novel: %s", raw)
+		}
+	})
+
+	t.Run("GetSeries decodes wire video_relate_book", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.Contains(r.URL.Path, "device_register"):
+				fmt.Fprint(w, `{"device_id":7100000000000001,"install_id":7200000000000001,"device_id_str":"7100000000000001","install_id_str":"7200000000000001"}`)
+			case strings.Contains(r.URL.Path, "video_detail"):
+				fmt.Fprint(w, `{"code":0,"data":{"video_data":{"series_id_str":"7100000000000101","series_title":"短剧线测","episode_cnt":12,"series_status":1,"related_novel_book_id":"7100000000009999"},"video_relate_book":{"book_info":{"book_id":"7100000000002001","book_name":"原著线测","book_short_name":"短剧线测","creation_status":"1","tags":"悬疑,穿越","read_count":"959435","thumb_url":"https://media.invalid/novel.jpg"}}}}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		sc, err := sdk.NewClient(sdk.Options{
+			Transport:      newSDKTransport(true),
+			ProfileStore:   filestore.New(filepath.Join(t.TempDir(), defaultProfileFile)),
+			APIOrigin:      srv.URL,
+			RegisterOrigin: srv.URL,
+			DeviceResets:   sdk.Int(0),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &Client{clientRuntime: clientRuntime{sdk: sc}}
+		got, err := c.GetSeries(t.Context(), "7100000000000101")
+		if err != nil {
+			t.Fatalf("GetSeries() error = %v", err)
+		}
+		want := &RelatedNovel{
+			BookID:     "7100000000002001",
+			Title:      "原著线测",
+			ShortTitle: "短剧线测",
+			Status:     int(model.NovelOngoing),
+			Tags:       []string{"悬疑", "穿越"},
+			Reads:      959435,
+			CoverURL:   "https://media.invalid/novel.jpg",
+		}
+		if !reflect.DeepEqual(got.RelatedNovel, want) {
+			t.Fatalf("GetSeries().RelatedNovel = %+v, want %+v", got.RelatedNovel, want)
+		}
+	})
 }

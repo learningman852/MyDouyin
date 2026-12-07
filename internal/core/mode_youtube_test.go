@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -90,6 +91,17 @@ func postPlay(t *testing.T, c *Core, id string) (int, errorEnvelope) {
 	return resp.StatusCode, env
 }
 
+func TestYTBotChallengeDoesNotAskForDeviceLogin(t *testing.T) {
+	c := startYTCore(t)
+	newYTService = func(yt.Config) yt.Service {
+		return &fakeYT{ws: &yt.WatchSession{NeedSignIn: true, PlayabilityErr: "请登录，以便我们确认你不是聊天机器人"}}
+	}
+	status, env := postPlay(t, c, "dQw4w9WgXcQ")
+	if status != http.StatusForbidden || env.Error.Code != "youtube_verification" || env.Error.Action != ActionProxy {
+		t.Fatalf("play test: HTTP %d, %+v", status, env.Error)
+	}
+}
+
 // fakeCompanion is a paired desktop whose YouTube signer fails as told.
 type fakeCompanion struct {
 	mu   sync.Mutex
@@ -160,8 +172,9 @@ func TestYouTubeSignsInTVWebView(t *testing.T) {
 				ID     string `json:"id"`
 				Method string `json:"method"`
 				Params struct {
-					URL string `json:"url"`
-					JS  string `json:"js"`
+					URL   string `json:"url"`
+					JS    string `json:"js"`
+					Blank bool   `json:"blank"`
 				} `json:"params"`
 			}
 			if wsjson.Read(ctx, conn, &req) != nil {
@@ -181,8 +194,10 @@ func TestYouTubeSignsInTVWebView(t *testing.T) {
 					step, value = s.mark, s.value
 				}
 			}
-			if req.Method != "webview.eval" || req.Params.URL != ytSignPage {
-				step = "bad " + req.Method + " " + req.Params.URL
+			// blank: the WebView does not fetch the page, which it would without
+			// the proxy the core uses (#142).
+			if req.Method != "webview.eval" || req.Params.URL != ytSignPage || !req.Params.Blank {
+				step = fmt.Sprintf("bad %s %s blank=%t", req.Method, req.Params.URL, req.Params.Blank)
 			}
 			mu.Lock()
 			steps = append(steps, step)

@@ -27,14 +27,34 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
@@ -48,9 +68,12 @@ import dev.margbug.mydouyin.tv.core.Aspect
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.SearchResponse
 import dev.margbug.mydouyin.tv.core.TvSettings
+import dev.margbug.mydouyin.tv.core.TvUpdate
 import dev.margbug.mydouyin.tv.core.WebLoginSite
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
+import dev.margbug.mydouyin.tv.ui.theme.TvDims
+import kotlinx.coroutines.launch
 
 // ------------------------------------------------------------------ search
 
@@ -67,52 +90,31 @@ fun SearchPane(vm: AppViewModel) {
     val s = vm.search
     Row(Modifier.fillMaxSize().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
         Column(Modifier.width(264.dp).focusRestorer(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            val shown = when (s.layout) {
-                KeyboardLayout.T9 -> if (s.t9Digits.isEmpty()) "按数字键选首字母" else s.t9Digits.map { T9.KEYS[it.toString()].orEmpty().ifEmpty { it.toString() } }.joinToString(" ")
-                KeyboardLayout.LETTERS -> s.text.ifEmpty { "输入拼音首字母或英文" }
-            }
             Text(
-                shown,
+                s.text.ifEmpty { if (s.layout == KeyboardLayout.T9) "按数字键选首字母" else "输入拼音首字母或英文" },
                 style = MaterialTheme.typography.titleMedium,
-                color = if (s.text.isEmpty() && s.t9Digits.isEmpty()) TvColors.textFaint else TvColors.text,
+                color = if (s.text.isEmpty()) TvColors.textFaint else TvColors.text,
                 maxLines = 1,
                 modifier = Modifier.fillMaxWidth().background(TvColors.surface, RoundedCornerShape(10.dp)).padding(14.dp),
             )
-            val keys = if (s.layout == KeyboardLayout.T9) T9.KEYS.keys.toList() else LETTER_KEYS
-            val perRow = if (s.layout == KeyboardLayout.T9) 3 else 6
-            keys.chunked(perRow).forEach { row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    row.forEach { k ->
-                        TvSurface(
-                            onClick = { vm.typeKey(k) },
-                            modifier = Modifier.size(width = if (perRow == 3) 82.dp else 37.dp, height = if (perRow == 3) 54.dp else 37.dp),
-                            shape = RoundedCornerShape(8.dp),
-                        ) {
-                            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(k, style = MaterialTheme.typography.titleSmall, color = TvColors.text)
-                                if (perRow == 3) Text(T9.KEYS[k].orEmpty(), style = MaterialTheme.typography.labelSmall, color = TvColors.textDim)
-                            }
-                        }
-                    }
-                }
-            }
+            if (s.layout == KeyboardLayout.T9) T9Keypad(vm, s.picking) else LetterKeypad(vm)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PillButton("⌫", vm::backspace)
                 PillButton("清空", vm::clearInput)
                 PillButton(if (s.layout == KeyboardLayout.T9) "A–Z" else "T9", vm::toggleKeyboard)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (s.layout == KeyboardLayout.LETTERS) PillButton("搜索", { vm.submitSearch(s.text) }, selected = true)
+                PillButton("搜索", { vm.submitSearch(s.text) }, selected = true)
                 PillButton("手机输入", vm::openPhoneRemote, leading = "📱")
             }
         }
-        val candidates = vm.candidates()
+        val candidates = s.candidates()
         LazyColumn(
             Modifier.width(200.dp).fillMaxHeight().focusRestorer(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(vertical = 4.dp, horizontal = 4.dp),
         ) {
-            item { Text(if (s.t9Digits.isEmpty() && s.text.isEmpty()) "热搜与最近" else "猜你想搜", style = MaterialTheme.typography.labelMedium, color = TvColors.textDim) }
+            item { Text(if (s.text.isEmpty()) "热搜与最近" else "猜你想搜", style = MaterialTheme.typography.labelMedium, color = TvColors.textDim) }
             items(candidates, key = { it }) { word ->
                 val recent = word in s.suggest.recent
                 PillButton(
@@ -124,14 +126,18 @@ fun SearchPane(vm: AppViewModel) {
             }
             if (s.suggest.recent.isNotEmpty()) item { PillButton("清空最近搜索", { vm.deleteRecent("") }) }
         }
-        Box(Modifier.weight(1f).fillMaxHeight()) {
-            when (val r = s.results) {
-                null -> StatusMessage("挑一个词，或者用手机扫码输入")
-                Load.Loading -> StatusMessage("正在搜索「${s.submitted}」…")
-                is Load.Failed -> ErrorPane(vm, r.error) { vm.submitSearch(s.submitted) }
+        Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            val submission = s.submission
+            val query = submission?.query ?: s.text.trim()
+            SearchScopeButton(query, submission, vm::submitSearch)
+            if (submission == null) {
+                StatusMessage("挑一个词，或者用手机扫码输入")
+            } else when (val r = submission.load) {
+                Load.Loading -> StatusMessage("正在搜索「${submission.query}」…")
+                is Load.Failed -> ErrorPane(vm, r.error, retry = vm::retrySearch)
                 is Load.Ready -> CompositionLocalProvider(LocalBringIntoViewSpec provides PivotSpec(0.4f)) {
                     LazyColumn(Modifier.fillMaxSize().focusRestorer(), verticalArrangement = Arrangement.spacedBy(16.dp), contentPadding = PaddingValues(bottom = 120.dp)) {
-                        searchResultItems(vm, s.submitted, r.value)
+                        searchResultItems(vm, submission, r.value)
                     }
                 }
             }
@@ -139,8 +145,16 @@ fun SearchPane(vm: AppViewModel) {
     }
 }
 
-private fun LazyListScope.searchResultItems(vm: AppViewModel, query: String, result: SearchResponse) {
-    item { Text("「$query」的结果", style = MaterialTheme.typography.titleLarge, color = TvColors.text) }
+@Composable
+private fun SearchScopeButton(query: String, submission: SearchSubmission?, submit: (String, Boolean) -> Unit) {
+    if (query.isEmpty()) return
+    val all = submission != null && submission.query == query && submission.mode == null
+    PillButton(if (all) "仅搜索当前模式" else "在所有来源中搜索", { submit(query, !all) })
+}
+
+private fun LazyListScope.searchResultItems(vm: AppViewModel, submission: SearchSubmission, result: SearchResponse) {
+    val scope = submission.mode?.let { vm.modeInfo(it).label } ?: "所有来源"
+    item { Text("「${submission.query}」的结果 · $scope", style = MaterialTheme.typography.titleLarge, color = TvColors.text) }
     items(result.sections, key = { it.source.id }) { section ->
         Column {
             SectionTitle("${section.label} · ${section.items.size}")
@@ -159,15 +173,101 @@ private fun LazyListScope.searchResultItems(vm: AppViewModel, query: String, res
 }
 
 @Composable
+private fun LetterKeypad(vm: AppViewModel) {
+    LETTER_KEYS.chunked(6).forEach { row ->
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            row.forEach { k ->
+                TvSurface(onClick = { vm.pressKey(k) }, modifier = Modifier.size(37.dp), shape = RoundedCornerShape(8.dp)) {
+                    Text(k, style = MaterialTheme.typography.titleSmall, color = TvColors.text, modifier = Modifier.align(Alignment.Center))
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Nine-key pad. A lettered key opens a picker over the pad with its letters and digit; OK types the
+ * focused one, Back cancels ([AppViewModel.backInsidePage]), and focus goes back to the key either way.
+ */
+@Composable
+private fun T9Keypad(vm: AppViewModel, picking: String?) {
+    val keyFocus = remember { T9.KEYS.keys.associateWith { FocusRequester() } }
+    val firstOption = remember { FocusRequester() }
+    var returnTo by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(picking) {
+        if (picking != null) {
+            returnTo = picking
+            runCatching { firstOption.requestFocus() }
+        } else {
+            returnTo?.let { runCatching { keyFocus.getValue(it).requestFocus() } }
+            returnTo = null
+        }
+    }
+    Box {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            T9.KEYS.keys.chunked(3).forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    row.forEach { k ->
+                        TvSurface(
+                            onClick = { vm.pressKey(k) },
+                            modifier = Modifier.size(width = 82.dp, height = 54.dp).focusRequester(keyFocus.getValue(k))
+                                .focusProperties { canFocus = picking == null },
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
+                            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(k, style = MaterialTheme.typography.titleSmall, color = TvColors.text)
+                                Text(T9.KEYS[k].orEmpty(), style = MaterialTheme.typography.labelSmall, color = TvColors.textDim)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (picking != null) {
+            Column(
+                Modifier.matchParentSize().background(TvColors.ground.copy(alpha = 0.92f), RoundedCornerShape(12.dp)),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text("按键 $picking · 选一个字符", style = MaterialTheme.typography.labelMedium, color = TvColors.textDim)
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val options = T9.options(picking)
+                    options.forEachIndexed { i, option ->
+                        TvSurface(
+                            onClick = { vm.pickLetter(option) },
+                            // The D-pad stays in the picker until a pick or Back.
+                            modifier = Modifier.size(width = 46.dp, height = 60.dp)
+                                .focusProperties {
+                                    up = FocusRequester.Cancel
+                                    down = FocusRequester.Cancel
+                                    if (i == 0) left = FocusRequester.Cancel
+                                    if (i == options.lastIndex) right = FocusRequester.Cancel
+                                }
+                                .then(if (i == 0) Modifier.focusRequester(firstOption) else Modifier),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text(option, style = MaterialTheme.typography.headlineSmall, color = TvColors.text, modifier = Modifier.align(Alignment.Center))
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                KeyHint("返回", "取消")
+            }
+        }
+    }
+}
+
+@Composable
 private fun TouchSearchPane(vm: AppViewModel) {
     val state = vm.search
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
     val accent = LocalAccent.current
-    fun submit(word: String) {
+    fun submit(word: String, allSources: Boolean = false) {
         if (word.isBlank()) return
         if (word != state.text) vm.setSearchText(word)
-        vm.submitSearch(word)
+        vm.submitSearch(word, allSources)
         keyboard?.hide()
         focus.clearFocus()
     }
@@ -205,11 +305,13 @@ private fun TouchSearchPane(vm: AppViewModel) {
             } else if (state.suggest.suggestions.isNotEmpty()) {
                 item { SearchWords("猜你想搜", state.suggest.suggestions, ::submit) }
             }
-            when (val result = state.results) {
-                null -> Unit
-                Load.Loading -> item { StatusMessage("正在搜索「${state.submitted}」…") }
-                is Load.Failed -> item { ErrorPane(vm, result.error) { vm.submitSearch(state.submitted) } }
-                is Load.Ready -> searchResultItems(vm, state.submitted, result.value)
+            val submission = state.submission
+            val query = state.text.trim().ifEmpty { submission?.query.orEmpty() }
+            if (query.isNotEmpty()) item { SearchScopeButton(query, submission, ::submit) }
+            if (submission != null) when (val result = submission.load) {
+                Load.Loading -> item { StatusMessage("正在搜索「${submission.query}」…") }
+                is Load.Failed -> item { ErrorPane(vm, result.error, retry = vm::retrySearch) }
+                is Load.Ready -> searchResultItems(vm, submission, result.value)
             }
         }
     }
@@ -279,6 +381,9 @@ private fun <T> cycle(options: List<T>, current: T): T = options[(options.indexO
 
 private fun pct(v: Float) = "${(v * 100).toInt()}%"
 
+/** Settings.PreferredQuality's values (internal/core qualityRank), "" for 自动 (Douyin's 智能). */
+private val PREFERRED_QUALITIES = listOf("", "4K", "2K", "1080P", "720P", "540P")
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SettingsPane(vm: AppViewModel) {
@@ -291,6 +396,11 @@ fun SettingsPane(vm: AppViewModel) {
             item { SettingsHeader("播放") }
             item { SettingRow("自动连播下一集", onOff(s.autoplayNext)) { set { it.copy(autoplayNext = !it.autoplayNext) } } }
             item { SettingRow("跳过片头片尾", onOff(s.skipIntroOutro)) { set { it.copy(skipIntroOutro = !it.skipIntroOutro) } } }
+            item {
+                SettingRow("抖音/TikTok 偏好分辨率", s.preferredQuality.ifEmpty { "自动" }) {
+                    set { it.copy(preferredQuality = cycle(PREFERRED_QUALITIES, it.preferredQuality)) }
+                }
+            }
             item { SettingRow("刷视频时跳过直播", onOff(s.skipLive)) { set { it.copy(skipLive = !it.skipLive) } } }
             item { SettingRow("竖屏氛围光", if (s.oledPureBlack) "OLED 纯黑" else "柔光") { set { it.copy(oledPureBlack = !it.oledPureBlack) } } }
             item { SettingsHeader("弹幕") }
@@ -306,23 +416,107 @@ fun SettingsPane(vm: AppViewModel) {
             item { SettingsHeader("网络与地区") }
             item { SettingRow("代理", s.proxyUrl.ifEmpty { "跟随系统" } + " · 用手机修改") { vm.openPhoneRemote() } }
             item { SettingRow("TikTok 地区", s.tiktokRegion) { set { it.copy(tiktokRegion = cycle(listOf("US", "JP", "GB", "SG", "TW", "KR", "DE"), it.tiktokRegion)) } } }
-            item { SettingRow("启动时进入", vm.modeInfo(s.defaultMode).label) { set { it.copy(defaultMode = cycle(Mode.entries, it.defaultMode)) } } }
+            item { SettingRow("默认启动平台", vm.modeInfo(s.defaultMode).label) { set { it.copy(defaultMode = cycle(Mode.entries, it.defaultMode)) } } }
             item { SettingsHeader("账号") }
             items(Mode.entries.filter { it != Mode.TVBOX }, key = { "acct-${it.id}" }) { m -> // MyTV has no account
                 val st = vm.auth.modes[m.id]
                 val info = vm.modeInfo(m)
                 val signedIn = st?.signedIn ?: info.signedIn
                 val action = when {
-                    signedIn -> "已登录 ${st?.account.orEmpty()} · ${if (isTv) "OK 退出" else "退出"}"
+                    signedIn -> listOfNotNull("已登录", st?.account?.takeIf { it.isNotBlank() }, "管理").joinToString(" · ")
                     isTv -> "未登录 · OK 扫码"
                     WebLoginSite.forMode(m) != null -> "未登录 · 网页登录"
                     else -> "未登录 · 扫码登录"
                 }
                 SettingRow(info.label, action) {
-                    if (signedIn) vm.logout(m) else vm.startLogin(m, preferWeb = !isTv)
+                    if (signedIn) vm.openAccount(m) else vm.startLogin(m, preferWeb = !isTv)
                 }
             }
+            item { SettingsHeader("版本与更新") }
+            item { SettingRow("当前版本", appVersionLine(), vm::checkUpdate) }
+            item { SettingRow("检查更新", updateLabel(vm.update)) { if (vm.update.release == null) vm.checkUpdate() } }
+            vm.update.release?.let { release -> item(key = "update-card") { UpdateCard(vm, vm.update, release) } }
         }
+    }
+}
+
+private fun updateLabel(u: UpdateUi): String = when (u) {
+    UpdateUi.Idle -> "检查"
+    UpdateUi.Checking -> "检查中…"
+    is UpdateUi.Latest -> "已是最新（${u.version}）"
+    is UpdateUi.Found -> "发现新版本 ${u.update.latest}"
+    is UpdateUi.Downloading -> "下载中"
+    is UpdateUi.Ready -> if (u.needsPermission) "等待允许安装" else "已下载"
+    is UpdateUi.Failed -> if (u.update == null) "${u.message} · 重试" else "下载出错"
+}
+
+private fun mb(bytes: Long) = "%.1f MB".format(bytes / 1048576.0)
+
+/** The found release: its notes, and one button whose action follows the download, so focus stays on it. */
+@Composable
+private fun UpdateCard(vm: AppViewModel, u: UpdateUi, release: TvUpdate) {
+    Column(
+        Modifier.fillMaxWidth().background(TvColors.surface, RoundedCornerShape(12.dp)).padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("新版本 ${release.latest}（当前 ${release.current}）", style = MaterialTheme.typography.titleMedium, color = TvColors.text)
+        ReleaseNotes(plainNotes(release.notes))
+        Text("覆盖安装，设置、登录和观看记录都会保留。", style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
+        when (u) {
+            is UpdateUi.Downloading -> {
+                val fraction = if (u.total > 0) (u.done.toFloat() / u.total).coerceIn(0f, 1f) else 0f
+                Box(Modifier.fillMaxWidth().height(6.dp).background(TvColors.surfaceHigh, RoundedCornerShape(3.dp))) {
+                    Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(LocalAccent.current, RoundedCornerShape(3.dp)))
+                }
+                Text(
+                    if (u.total > 0) "${(fraction * 100).toInt()}% · ${mb(u.done)} / ${mb(u.total)}" else mb(u.done),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TvColors.textDim,
+                )
+            }
+            is UpdateUi.Ready -> if (u.needsPermission) Text(
+                "系统还没允许 MyDouyin 安装应用：在打开的设置页里允许「安装未知应用」，返回后会自动继续安装。",
+                style = MaterialTheme.typography.bodySmall,
+                color = TvColors.textDim,
+            )
+            is UpdateUi.Failed -> Text(u.message, style = MaterialTheme.typography.bodySmall, color = TvColors.danger)
+            else -> Unit
+        }
+        val (label, action) = when (u) {
+            is UpdateUi.Downloading -> "取消下载" to vm::cancelUpdate
+            is UpdateUi.Ready -> if (u.needsPermission) "去允许安装" to vm::allowInstalls else "安装" to vm::installUpdate
+            is UpdateUi.Failed -> "重试下载" to vm::downloadUpdate
+            else -> "下载并安装" to vm::downloadUpdate
+        }
+        PillButton(label, action, selected = true)
+    }
+}
+
+/** Release notes in a box the remote scrolls: Up and Down move the text until it ends, then move focus on. */
+@Composable
+private fun ReleaseNotes(notes: String) {
+    val scroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    var focused by remember { mutableStateOf(false) }
+    Box(
+        Modifier.fillMaxWidth().heightIn(max = 240.dp)
+            .background(TvColors.ground, RoundedCornerShape(10.dp))
+            .border(TvDims.focusBorder, if (focused) TvColors.focusRing else Color.Transparent, RoundedCornerShape(10.dp))
+            .onFocusChanged { focused = it.isFocused }
+            .onPreviewKeyEvent { e ->
+                if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                val step = scroll.viewportSize * 0.8f
+                when {
+                    e.key == Key.DirectionDown && scroll.value < scroll.maxValue -> { scope.launch { scroll.animateScrollBy(step) }; true }
+                    e.key == Key.DirectionUp && scroll.value > 0 -> { scope.launch { scroll.animateScrollBy(-step) }; true }
+                    else -> false
+                }
+            }
+            .focusable()
+            .verticalScroll(scroll)
+            .padding(14.dp),
+    ) {
+        Text(notes.ifEmpty { "这个版本没有更新说明" }, style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
     }
 }
 

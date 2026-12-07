@@ -39,6 +39,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
@@ -75,6 +76,7 @@ fun AppRoot(vm: AppViewModel) {
                         vm::startCore,
                     )
                     is CoreUi.Failed -> CoreProblem("内核启动失败", core.message, vm::startCore)
+                    is CoreUi.Crashed -> CoreProblem("内核上次启动时崩溃了", core.report, vm::startCore, log = true)
                     CoreUi.Ready -> ReadyRoot(vm)
                 }
                 ToastHost(vm.toast, Modifier.align(Alignment.BottomCenter).then(if (isTv) Modifier else Modifier.safeDrawingPadding()))
@@ -84,7 +86,7 @@ fun AppRoot(vm: AppViewModel) {
 }
 
 @Composable
-private fun CoreProblem(title: String, detail: String, retry: () -> Unit) {
+private fun CoreProblem(title: String, detail: String, retry: () -> Unit, log: Boolean = false) {
     val focus = remember { FocusRequester() }
     Column(
         Modifier.fillMaxSize().padding(horizontal = if (LocalIsTv.current) 120.dp else 24.dp),
@@ -92,10 +94,23 @@ private fun CoreProblem(title: String, detail: String, retry: () -> Unit) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(title, style = MaterialTheme.typography.headlineMedium, color = TvColors.text)
-        Text(detail, style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim, textAlign = TextAlign.Center, modifier = Modifier.padding(vertical = 20.dp))
+        if (log) {
+            // The report can outgrow a 540dp-tall TV screen: it scrolls, and 重试 stays on screen.
+            Text(
+                detail,
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                color = TvColors.textDim,
+                modifier = Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 20.dp),
+            )
+        } else {
+            Text(detail, style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim, textAlign = TextAlign.Center, modifier = Modifier.padding(vertical = 20.dp))
+        }
         PillButton("重试", retry, Modifier.focusRequester(focus))
     }
-    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        runCatching { focus.requestFocus() }
+    }
 }
 
 /** Unwraps modals to the layer underneath them. */
@@ -142,6 +157,7 @@ private fun ReadyRoot(vm: AppViewModel) {
         when (remote.kind) {
             ModalKind.PHONE_REMOTE -> PhoneRemoteModal(vm)
             ModalKind.LOGIN -> LoginModal(vm)
+            ModalKind.LOGOUT -> AccountModal(vm)
         }
     }
     WebLoginDialog(vm)
@@ -210,7 +226,7 @@ private fun ModePickerOverlay(vm: AppViewModel) {
     val isTv = LocalIsTv.current
     OverlayFrame(Color(0xE6000000), { vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.DOWN)) }) {
         Column(
-            modifier = if (isTv) Modifier else Modifier.pointerInput(Unit) { detectTapGestures {} },
+            modifier = Modifier.pointerInput(Unit) { detectTapGestures {} },
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Text("切换模式", style = MaterialTheme.typography.headlineSmall, color = TvColors.text)
@@ -226,7 +242,7 @@ private fun ModePickerOverlay(vm: AppViewModel) {
                     CompositionLocalProvider(LocalAccent provides accent) {
                         TvSurface(
                             onClick = {
-                                vm.selectMode(m)
+                                vm.chooseMode(m)
                                 vm.intent(UiIntent.ModeChosen)
                             },
                             modifier = Modifier.size(width = 112.dp, height = 150.dp).let { if (m == vm.mode) it.focusRequester(first) else it },
@@ -266,9 +282,9 @@ private fun ModePickerOverlay(vm: AppViewModel) {
 private fun OverlayFrame(color: Color, onClose: () -> Unit, content: @Composable () -> Unit) {
     val isTv = LocalIsTv.current
     Box(Modifier.fillMaxSize().background(color), contentAlignment = Alignment.Center) {
-        if (!isTv) {
-            Box(Modifier.matchParentSize().pointerInput(onClose) { detectTapGestures { onClose() } })
-        }
+        val backdrop = Modifier.matchParentSize()
+        if (isTv) Box(backdrop.tvPointerClick(onClick = onClose))
+        else Box(backdrop.pointerInput(onClose) { detectTapGestures { onClose() } })
         Box(if (isTv) Modifier else Modifier.safeDrawingPadding().padding(16.dp), contentAlignment = Alignment.Center) {
             content()
         }
@@ -282,7 +298,8 @@ private fun ModalFrame(title: String, onClose: () -> Unit, content: @Composable 
     OverlayFrame(Color(0xEB000000), onClose) {
         Column(
             Modifier.width(620.dp).background(TvColors.surface, RoundedCornerShape(20.dp))
-                .then(if (isTv) Modifier else Modifier.pointerInput(Unit) { detectTapGestures {} }.verticalScroll(rememberScrollState()))
+                .pointerInput(Unit) { detectTapGestures {} }
+                .then(if (isTv) Modifier else Modifier.verticalScroll(rememberScrollState()))
                 .padding(if (isTv) 28.dp else 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -299,12 +316,26 @@ private fun ModalFrame(title: String, onClose: () -> Unit, content: @Composable 
 }
 
 @Composable
+private fun AccountModal(vm: AppViewModel) {
+    val mode = vm.accountMode
+    ModalFrame(vm.modeInfo(mode).label, vm::closeModal) {
+        val account = vm.auth.modes[mode.id]?.account.orEmpty()
+        Text(account.ifBlank { "已登录" }, color = TvColors.text)
+        PillButton("退出登录", { vm.logout(mode) })
+    }
+}
+
+@Composable
 private fun PhoneRemoteModal(vm: AppViewModel) {
     ModalFrame("手机扫码助手", vm::closeModal) {
-        if (vm.remoteWebUrl.isEmpty()) {
-            Text("内核没有开启局域网助手", color = TvColors.textDim)
-        } else {
-            Row(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
+        when {
+            vm.remoteWebUrl.isEmpty() -> Text("内核没有开启局域网助手", color = TvColors.textDim)
+            !phoneCanReach(vm.remoteWebUrl) -> Text(
+                "电视还没有局域网地址，手机扫码会连不上。请确认电视已连上 Wi-Fi 或网线，再点「重新获取地址」。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TvColors.danger,
+            )
+            else -> Row(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
                 QrCode(vm.remoteWebUrl, 200.dp)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("用手机相机扫码（同一 Wi-Fi），无需装 App：", style = MaterialTheme.typography.bodyMedium, color = TvColors.text)
@@ -312,9 +343,15 @@ private fun PhoneRemoteModal(vm: AppViewModel) {
                         Text("· $it", style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
                     }
                     Text(vm.remoteWebUrl, style = MaterialTheme.typography.labelSmall, color = TvColors.textFaint)
+                    Text(
+                        "扫码成功后电视会提示「手机已连接扫码助手」。打不开时：手机和电视要连同一个 Wi-Fi（不要用访客网络），手机先关掉代理/VPN。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TvColors.textDim,
+                    )
                 }
             }
         }
+        if (vm.remoteWebUrl.isNotEmpty()) PillButton("重新获取地址", vm::refreshRemoteUrl)
     }
 }
 
@@ -329,7 +366,8 @@ private fun LoginModal(vm: AppViewModel) {
             is Load.Ready -> {
                 val q = s.value
                 Row(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
-                    QrCode(q.qrUrl.ifEmpty { q.verificationUrl }, 220.dp)
+                    val code = q.qrUrl.ifEmpty { q.verificationUrl }
+                    if (code.isNotEmpty() && !login.retry) QrCode(code, 220.dp)
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.width(300.dp)) {
                         if (q.userCode.isNotEmpty()) {
                             Text("设备码", style = MaterialTheme.typography.labelMedium, color = TvColors.textDim)
@@ -340,8 +378,10 @@ private fun LoginModal(vm: AppViewModel) {
                         Text(login.message.ifEmpty { "等待扫码…" }, style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
                     }
                 }
-                if (login.message.contains("过期")) PillButton("刷新二维码", { vm.startLogin(login.mode, preferWeb = !isTv) })
             }
+        }
+        if (login.retry || login.start is Load.Failed) {
+            PillButton("刷新二维码", { vm.startLogin(login.mode, preferWeb = !isTv) })
         }
     }
 }

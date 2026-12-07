@@ -51,6 +51,7 @@ type Client struct {
 	mediaProxyTr *http.Transport
 	api          *http.Client
 	media        *http.Client
+	liveMedia    *http.Client
 	proxy        atomic.Pointer[url.URL]
 
 	// Discovery endpoints; tests point them at httptest servers.
@@ -180,13 +181,41 @@ func New(cfg Config) *Client {
 	c.directTr = netproxy.NewTransport(nil)
 	c.directTr.DialTLSContext = tolerantDialTLS(nil)
 	c.directTr.ForceAttemptHTTP2 = true // a custom TLS dial turns HTTP/2 off otherwise
-	c.api = &http.Client{Transport: netproxy.WithReleaseMirror(c.tr), Timeout: apiTimeout}
-	c.media = &http.Client{Transport: &mediaRoundTripper{c: c}}
+	c.api = &http.Client{Transport: relayTransport{c, netproxy.WithReleaseMirror(c.tr)}, Timeout: apiTimeout}
+	c.media = &http.Client{Transport: relayTransport{c, &mediaRoundTripper{c: c}}}
+	c.liveMedia = &http.Client{Transport: relayTransport{c, &mediaRoundTripper{c: c, proxyFirst: true}}}
 	return c
+}
+
+// relayTransport sends a loopback request through the external engine's
+// relay when the engine runs on another machine (companion.relayURL), and
+// everything else to next. The response keeps the request as sent, so
+// redirects and playlists resolve against the engine's loopback URL.
+type relayTransport struct {
+	c    *Client
+	next http.RoundTripper
+}
+
+func (t relayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	u := t.c.companion().relayURL(req.URL)
+	if u == nil {
+		return t.next.RoundTrip(req)
+	}
+	out := req.Clone(req.Context())
+	out.URL, out.Host = u, ""
+	resp, err := t.next.RoundTrip(out)
+	if resp != nil {
+		resp.Request = req
+	}
+	return resp, err
 }
 
 // MediaClient returns a client without a whole-request timeout for streams.
 func (c *Client) MediaClient() *http.Client { return c.media }
+
+// LiveMediaClient uses the configured proxy first for public hosts. A stalled
+// direct connection would otherwise use up the player’s live probe deadline.
+func (c *Client) LiveMediaClient() *http.Client { return c.liveMedia }
 
 func (c *Client) prefersProxy(host string) bool {
 	c.mu.RLock()
@@ -205,9 +234,10 @@ func (c *Client) markProxyHost(host string) {
 
 // mediaRoundTripper connects directly by default so domestic video CDNs are not
 // geo-blocked (403/404) by an overseas proxy, and automatically falls back to
-// c.tr (remembering the host for 30m) when a stream is only reachable via proxy.
+// the proxy (remembering the host for 30m) when it is only reachable that way.
 type mediaRoundTripper struct {
-	c *Client
+	c          *Client
+	proxyFirst bool
 }
 
 func (m *mediaRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -239,7 +269,7 @@ func (m *mediaRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 		return m.c.directTr.RoundTrip(req)
 	}
 	host := req.URL.Host
-	if m.c.prefersProxy(host) {
+	if m.proxyFirst || m.c.prefersProxy(host) {
 		resp, err := m.c.mediaProxyTr.RoundTrip(req)
 		if err == nil && (resp == nil || resp.StatusCode < 400) {
 			return resp, err
@@ -304,15 +334,15 @@ type slowSwitchReader struct {
 	origStart int64
 	origEnd   int64 // -1 means open-ended
 
-	mu          sync.Mutex
-	cur         io.ReadCloser
-	read        int64
-	startedAt   time.Time
-	settled     bool
-	needSwitch  bool
-	stalled     bool
-	closed      bool
-	stallTimer  *time.Timer
+	mu         sync.Mutex
+	cur        io.ReadCloser
+	read       int64
+	startedAt  time.Time
+	settled    bool
+	needSwitch bool
+	stalled    bool
+	closed     bool
+	stallTimer *time.Timer
 }
 
 func newSlowSwitchReader(c *Client, req *http.Request, resp *http.Response) *slowSwitchReader {
@@ -758,12 +788,23 @@ func isImageMagic(b []byte) bool {
 }
 
 // fetchSource reads an http(s) URL (following redirects; the final URL is
-// returned) or a local file path / file:// URL.
-func (c *Client) fetchSource(ctx context.Context, src string, headers map[string]string, limit int64) ([]byte, string, error) {
+// returned) or, when allowLocal is true, a local file path / file:// URL.
+// Windows UNC / network share paths are always rejected.
+func (c *Client) fetchSource(ctx context.Context, src string, headers map[string]string, limit int64, allowLocal bool) ([]byte, string, error) {
+	src = strings.TrimSpace(src)
 	if isHTTP(src) {
 		return c.do(ctx, http.MethodGet, src, nil, headers, c.ua, limit)
 	}
+	if !allowLocal {
+		return nil, "", fmt.Errorf("tvbox: refusing to read non-http source %q", src)
+	}
+	if isUNCPath(src) {
+		return nil, "", fmt.Errorf("tvbox: refusing to open UNC/network path %q", src)
+	}
 	p := localPath(src)
+	if isUNCPath(p) {
+		return nil, "", fmt.Errorf("tvbox: refusing to open UNC/network path %q", src)
+	}
 	f, err := os.Open(p)
 	if err != nil {
 		return nil, "", fmt.Errorf("tvbox: open %s: %w", p, err)
@@ -1593,13 +1634,11 @@ func isHeaderChar(b byte) bool {
 }
 
 func (c *Client) FetchSubtitle(ctx context.Context, track SubtitleTrack, headers map[string]string) ([]SubtitleCue, error) {
-	var data []byte
-	var err error
-	if isHTTP(track.URL) {
-		data, _, err = c.do(ctx, http.MethodGet, track.URL, nil, headers, DefaultUserAgent, maxSubtitleBytes)
-	} else {
-		data, _, err = c.fetchSource(ctx, track.URL, nil, maxSubtitleBytes)
+	u := strings.TrimSpace(track.URL)
+	if !isHTTP(u) {
+		return nil, fmt.Errorf("tvbox: refusing to fetch non-http subtitle %q", track.URL)
 	}
+	data, _, err := c.do(ctx, http.MethodGet, u, nil, headers, DefaultUserAgent, maxSubtitleBytes)
 	if err != nil {
 		return nil, err
 	}

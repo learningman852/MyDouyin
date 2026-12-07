@@ -72,6 +72,8 @@ func DetectExternalPlayers(custom string) []ExternalPlayer {
 			join(pf86, "DAUM", "PotPlayer", "PotPlayerMini.exe"))
 		add("mpv", "mpv", "mpv.exe", join(pf, "mpv", "mpv.exe"), join(local, "Programs", "mpv", "mpv.exe"),
 			join(home, "scoop", "apps", "mpv", "current", "mpv.exe"), join(os.Getenv("ProgramData"), "chocolatey", "bin", "mpv.exe"))
+		// SVP 4's own mpv, built with the VapourSynth its frame interpolation needs.
+		add("svp-mpv", "mpv（SVP）", join(pf86, "SVP 4", "mpv64", "mpv.exe"), join(pf, "SVP 4", "mpv64", "mpv.exe"))
 		add("mpvnet", "mpv.net", "mpvnet.exe", join(pf, "mpv.net", "mpvnet.exe"), join(local, "Programs", "mpv.net", "mpvnet.exe"))
 		add("vlc", "VLC", "vlc.exe", join(pf, "VideoLAN", "VLC", "vlc.exe"), join(pf86, "VideoLAN", "VLC", "vlc.exe"))
 		add("mpc-hc", "MPC-HC", "mpc-hc64.exe", join(pf, "MPC-HC", "mpc-hc64.exe"),
@@ -83,6 +85,30 @@ func DetectExternalPlayers(custom string) []ExternalPlayer {
 	return out
 }
 
+func validateExternalStreamURL(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", ErrNoPlayableURL
+	}
+	if strings.ContainsAny(s, "\r\n\x00") {
+		return "", fmt.Errorf("tvbox: invalid stream URL")
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("tvbox: unsupported external player URL scheme")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "rtmp", "rtmps":
+	default:
+		return "", fmt.Errorf("tvbox: unsupported external player URL scheme")
+	}
+	return s, nil
+}
+
+func cleanCLIValue(s string) string {
+	return strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(strings.TrimSpace(s))
+}
+
 // BuildExternalPlayerArgs returns the command that opens streamURL in player.
 // macOS .app bundles go through `open -a`; mpv, VLC and PotPlayer binaries get
 // title and header flags; any other binary gets just the URL.
@@ -90,15 +116,26 @@ func BuildExternalPlayerArgs(player ExternalPlayer, streamURL, title string, hea
 	if strings.TrimSpace(player.Path) == "" {
 		return "", nil, ErrNoExternalPlayer
 	}
-	if strings.TrimSpace(streamURL) == "" {
-		return "", nil, ErrNoPlayableURL
+	streamURL, err := validateExternalStreamURL(streamURL)
+	if err != nil {
+		return "", nil, err
 	}
 	if strings.HasSuffix(strings.TrimRight(player.Path, "/"), ".app") {
 		return "open", []string{"-a", player.Path, streamURL}, nil
 	}
+	var opts []string
+	for _, a := range player.Args {
+		if a = cleanCLIValue(a); a != "" && a != "--" {
+			opts = append(opts, a)
+		}
+	}
+	title = cleanCLIValue(title)
 	ua, referer := "", ""
 	var other []string
 	for k, v := range headers {
+		if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "\r\n\x00:") || strings.ContainsAny(v, "\r\n\x00") {
+			continue
+		}
 		switch {
 		case strings.EqualFold(k, "User-Agent"):
 			ua = v
@@ -108,7 +145,7 @@ func BuildExternalPlayerArgs(player ExternalPlayer, streamURL, title string, hea
 			other = append(other, k+": "+v)
 		}
 	}
-	var args []string
+	args := opts
 	switch playerKind(player) {
 	case "mpv":
 		if title != "" {
@@ -135,9 +172,9 @@ func BuildExternalPlayerArgs(player ExternalPlayer, streamURL, title string, hea
 		if referer != "" {
 			args = append(args, "--http-referrer="+referer)
 		}
-		args = append(args, streamURL)
-	case "potplayer":
-		args = append(args, streamURL)
+		args = append(args, "--", streamURL)
+	case "potplayer": // the address first, its /options after
+		args = append([]string{streamURL}, opts...)
 		if ua != "" {
 			args = append(args, "/user_agent="+ua)
 		}
@@ -149,6 +186,10 @@ func BuildExternalPlayerArgs(player ExternalPlayer, streamURL, title string, hea
 	}
 	return player.Path, args, nil
 }
+
+// Kind is the family whose options p takes: "mpv", "vlc", "potplayer", or
+// "" for another program.
+func (p ExternalPlayer) Kind() string { return playerKind(p) }
 
 func playerKind(p ExternalPlayer) string {
 	id := strings.ToLower(p.ID)

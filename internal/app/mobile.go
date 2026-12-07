@@ -97,7 +97,7 @@ func (a *app) mobileTabs() []mobileTab {
 // mobileView is Douyin's and TikTok's pages on a phone: a bar of the pages
 // across the top, then the video filling the rest, or the covers.
 func (a *app) mobileView(c *ui.Context, p *page) {
-	_, h := c.Size()
+	w, h := c.Size()
 	ui.Column(c.Key("m-root")).Fill().Children(func() {
 		a.mobileBar(c, p)
 		if a.m.search {
@@ -145,7 +145,8 @@ func (a *app) mobileView(c *ui.Context, p *page) {
 	case a.dms != nil:
 		panel = func() { a.dmPanel(c, a.dms) }
 	case a.sheet != nil && p.plays():
-		panel = func() { a.commentPanel(c, a.sheet) }
+		sh := a.sheet
+		panel = func() { a.commentPanel(c, sh, w) }
 	}
 	if panel != nil {
 		// A tap above the sheet puts it away, as in Douyin's app.
