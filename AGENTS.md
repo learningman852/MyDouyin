@@ -19,7 +19,7 @@
 ## 发版（Windows 应用内更新）
 1. 改 `mygo.json` 的 version，在 `CHANGELOG.md` 顶部加「## x.y.z（自用版）」小节，提交推 main。
 2. 用 mygo 打 windows-amd64 包并用**更新签名私钥**签名（环境变量 `MYGO_UPDATER_PRIVATE_KEY`），把 `*.tar.gz`、`*.delta`、`SHA256SUMS`、`update-windows-amd64.json` 和 `MyDouyin-win.zip` 提交到 `updates` 分支（只留最近 4 个全量包）。先推包文件、最后推 manifest。
-3. **需自行配置**：更新签名私钥（与 `mygo.json` 里的 publicKey 配对；在 Hark 工作区里，需要时向用户要，**绝不能提交**）。换私钥会导致已装版本无法应用内更新。
+3. Windows 更新签名私钥保存在本机 `%LOCALAPPDATA%\MyDouyinRelease\windows-updater-v2\mygo-update.dpapi`，仅发版账号可用 Windows DPAPI 解密。打包时只向构建进程设置 `MYGO_UPDATER_PRIVATE_KEY`，严禁提交私钥。旧公钥版本需手动覆盖安装 v0.2.95 或更新版本一次。
 - 不要用上游的 `publish-release.sh`（它发到上游自己的 R2 和 Release）。
 - 手动下载地址：https://github.com/learningman852/MyDouyin/raw/updates/MyDouyin-win.zip
 
